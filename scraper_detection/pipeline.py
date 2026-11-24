@@ -27,6 +27,14 @@ from scraper_detection.detection.platform_detector import (
     PlatformDetectionResult,
     PlatformDetector,
 )
+from scraper_detection.detection.review_detector import (
+    ReviewAppDetector,
+    ReviewDetectionResult,
+)
+from scraper_detection.detection.sms_detector import (
+    SMSDetectionResult,
+    SMSDetector,
+)
 from scraper_detection.extraction.contact_social_extractor import (
     ContactSocialExtractor,
     ExtractedContactSocial,
@@ -64,6 +72,8 @@ class StoreExtractionResult:
     contact_social: ExtractedContactSocial
     products: list[ExtractedProduct]
     marketing: MarketingDetectionResult | None = None
+    sms: SMSDetectionResult | None = None
+    reviews: ReviewDetectionResult | None = None
     evidence_records: list[EvidenceRecord] = field(default_factory=list)
 
     def get_evidence(self, field_name: str) -> EvidenceRecord | None:
@@ -114,6 +124,22 @@ class StoreExtractionResult:
                 if self.marketing and self.marketing.evidence
                 else 0.0
             ),
+            "detected_sms_platforms": (
+                self.sms.detected_platforms if self.sms else []
+            ),
+            "sms_confidence": (
+                self.sms.evidence.confidence
+                if self.sms and self.sms.evidence
+                else 0.0
+            ),
+            "detected_review_apps": (
+                self.reviews.detected_platforms if self.reviews else []
+            ),
+            "reviews_confidence": (
+                self.reviews.evidence.confidence
+                if self.reviews and self.reviews.evidence
+                else 0.0
+            ),
             "product_count": len(self.products),
             "total_evidence_records": len(self.evidence_records),
         }
@@ -125,6 +151,8 @@ class D3ExtractionPipeline:
     def __init__(self) -> None:
         self.platform_detector = PlatformDetector()
         self.marketing_detector = MarketingDetector()
+        self.sms_detector = SMSDetector()
+        self.review_detector = ReviewAppDetector()
         self.store_extractor = StoreExtractor()
         self.contact_social_extractor = ContactSocialExtractor()
         self.json_ld_extractor = JSONLDProductExtractor()
@@ -170,10 +198,16 @@ class D3ExtractionPipeline:
         # 5. Run Marketing Platform Detection across records
         marketing_result = self.marketing_detector.detect_from_crawl_records(records)
 
-        # 6. Run Product Extraction (JSON-LD first, DOM fallback) across accessible records
+        # 6. Run SMS Platform Detection across records
+        sms_result = self.sms_detector.detect_from_crawl_records(records)
+
+        # 7. Run Review App Detection across records
+        review_result = self.review_detector.detect_from_crawl_records(records)
+
+        # 8. Run Product Extraction (JSON-LD first, DOM fallback) across accessible records
         all_products = self._extract_products_from_records(records)
 
-        # 7. Assemble canonical EvidenceRecord collection
+        # 9. Assemble canonical EvidenceRecord collection
         evidence_records: list[EvidenceRecord] = []
 
         # Platform evidence
@@ -186,6 +220,20 @@ class D3ExtractionPipeline:
         for m_rec in marketing_result.records.values():
             if m_rec != marketing_result.evidence and m_rec not in evidence_records:
                 evidence_records.append(m_rec)
+
+        # SMS platform evidence
+        if sms_result.evidence:
+            evidence_records.append(sms_result.evidence)
+        for s_rec in sms_result.records.values():
+            if s_rec != sms_result.evidence and s_rec not in evidence_records:
+                evidence_records.append(s_rec)
+
+        # Review app evidence
+        if review_result.evidence:
+            evidence_records.append(review_result.evidence)
+        for r_rec in review_result.records.values():
+            if r_rec != review_result.evidence and r_rec not in evidence_records:
+                evidence_records.append(r_rec)
 
         # Store details evidence
         for rec in store_result.records.values():
@@ -214,6 +262,8 @@ class D3ExtractionPipeline:
             contact_social=cs_result,
             products=all_products,
             marketing=marketing_result,
+            sms=sms_result,
+            reviews=review_result,
             evidence_records=evidence_records,
         )
 

@@ -19,6 +19,28 @@ from scraper_detection.detection.platform_detector import (
     PlatformFingerprintRule,
     detect_ecommerce_platform,
 )
+from scraper_detection.detection.review_detector import (
+    ALL_REVIEW_PLATFORMS,
+    REVIEW_JUDGEME,
+    REVIEW_OKENDO,
+    REVIEW_RULES,
+    REVIEW_STAMPED,
+    REVIEW_YOTPO,
+    ReviewAppDetector,
+    ReviewDetectionResult,
+    ReviewFingerprintIndicator,
+    ReviewFingerprintRule,
+    detect_review_apps,
+)
+from scraper_detection.detection.sms_detector import (
+    SMS_RULES,
+    SMS_SMSBUMP,
+    SMSDetectionResult,
+    SMSDetector,
+    SMSFingerprintIndicator,
+    SMSFingerprintRule,
+    detect_sms_platforms,
+)
 
 __all__ = [
     "PlatformDetector",
@@ -38,4 +60,23 @@ __all__ = [
     "MARKETING_RULES",
     "MARKETING_KLAVIYO",
     "MARKETING_MAILCHIMP",
+    "SMSDetector",
+    "detect_sms_platforms",
+    "SMSDetectionResult",
+    "SMSFingerprintIndicator",
+    "SMSFingerprintRule",
+    "SMS_RULES",
+    "SMS_SMSBUMP",
+    "ReviewAppDetector",
+    "detect_review_apps",
+    "ReviewDetectionResult",
+    "ReviewFingerprintIndicator",
+    "ReviewFingerprintRule",
+    "REVIEW_RULES",
+    "REVIEW_YOTPO",
+    "REVIEW_OKENDO",
+    "REVIEW_STAMPED",
+    "REVIEW_JUDGEME",
+    "ALL_REVIEW_PLATFORMS",
 ]
+
