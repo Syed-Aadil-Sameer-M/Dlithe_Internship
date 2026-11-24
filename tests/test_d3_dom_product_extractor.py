@@ -206,6 +206,79 @@ def test_gbp_prices():
         assert p.get("product.currency") == expected_curr
 
 
+def test_jpy_prices():
+    test_cases = [
+        ("¥3,500", 3500.0, "JPY"),
+        ("¥ 3,500", 3500.0, "JPY"),
+        ("JPY 3,500", 3500.0, "JPY"),
+        ("3500¥", 3500.0, "JPY"),
+        ("¥12,800", 12800.0, "JPY"),
+    ]
+
+    for price_str, expected_price, expected_curr in test_cases:
+        html = f"""
+        <div class="product-tile">
+            <h4>Ceramic Tea Cup</h4>
+            <a href="/teacup">Link</a>
+            <span class="price">{price_str}</span>
+        </div>
+        """
+        products = extract_products_dom(html, source_url="https://example.jp")
+        assert len(products) == 1, f"Failed extracting card for {price_str}"
+        p = products[0]
+        assert p.get("product.price") == expected_price, f"Wrong price for {price_str}"
+        assert p.get("product.currency") == expected_curr, f"Wrong currency for {price_str}"
+        price_rec = p.get_record("product.price")
+        assert price_rec is not None
+        assert price_rec.status == EvidenceStatus.FOUND
+        assert price_rec.method == EvidenceMethod.DOM
+        curr_rec = p.get_record("product.currency")
+        assert curr_rec is not None
+        assert curr_rec.status == EvidenceStatus.FOUND
+        assert curr_rec.method == EvidenceMethod.DOM
+
+
+def test_unicode_currency_symbols_explicit_coverage():
+    """Explicitly verify actual Unicode currency symbols: ₹ (INR), € (EUR), £ (GBP), ¥ (JPY), $ (USD)."""
+    unicode_cases = [
+        ("₹", "₹1,499.00", 1499.0, "INR"),
+        ("€", "€79.95", 79.95, "EUR"),
+        ("£", "£45.50", 45.50, "GBP"),
+        ("¥", "¥8,900", 8900.0, "JPY"),
+        ("$", "$19.99", 19.99, "USD"),
+    ]
+
+    for symbol, text, exp_price, exp_currency in unicode_cases:
+        # 1. normalize_price_and_currency unit-level
+        price, curr, status = normalize_price_and_currency(text)
+        assert price == exp_price, f"Price extraction failed for symbol {symbol} in {text}"
+        assert curr == exp_currency, f"Currency extraction failed for symbol {symbol} in {text}"
+        assert status == EvidenceStatus.FOUND
+
+        # 2. End-to-end DOM extraction
+        html = f"""
+        <div class="product-card">
+            <h2 class="product-title">Unicode Item {symbol}</h2>
+            <a href="/item-{exp_currency.lower()}">Link</a>
+            <span class="price">{text}</span>
+        </div>
+        """
+        products = extract_products_dom(html, source_url="https://example.com")
+        assert len(products) == 1
+        item = products[0]
+        assert item.get("product.price") == exp_price
+        assert item.get("product.currency") == exp_currency
+
+        p_rec = item.get_record("product.price")
+        c_rec = item.get_record("product.currency")
+        assert p_rec is not None
+        assert c_rec is not None
+        assert p_rec.status == EvidenceStatus.FOUND
+        assert c_rec.status == EvidenceStatus.FOUND
+        assert p_rec.value == exp_price
+        assert c_rec.value == exp_currency
+
+
 def test_thousands_and_decimals():
     # Standard thousand comma, Indian comma, European thousand dot and decimal comma
     p1, c1, _ = normalize_price_and_currency("$1,299.99")

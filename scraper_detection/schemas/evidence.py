@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -37,6 +37,65 @@ class EvidenceRecord:
     def __post_init__(self):
         if not 0.0 <= self.confidence <= 1.0:
             raise ValueError("Confidence must be between 0.0 and 1.0")
+
+
+def map_access_state(access_state: Any) -> EvidenceStatus | None:
+    """Map a D2 AccessState or string to an EvidenceStatus for non-accessible pages.
+
+    Returns:
+        EvidenceStatus.BLOCKED, EvidenceStatus.UNAVAILABLE, or EvidenceStatus.ERROR
+        if the page access was not accessible.
+        Returns None if the page is Accessible (indicating normal extraction should proceed).
+    """
+    if access_state is None:
+        return None
+
+    if isinstance(access_state, Enum):
+        val = access_state.value
+    else:
+        val = str(access_state)
+
+    normalized = val.strip().lower()
+
+    if normalized == "accessible":
+        return None
+    elif normalized == "blocked":
+        return EvidenceStatus.BLOCKED
+    elif normalized == "unavailable":
+        return EvidenceStatus.UNAVAILABLE
+    elif normalized == "error":
+        return EvidenceStatus.ERROR
+    else:
+        return EvidenceStatus.UNAVAILABLE
+
+
+def parse_iso_timestamp(ts: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp string or datetime object safely into a UTC datetime.
+
+    Returns None if ts is missing, empty, or cannot be parsed.
+    """
+    if ts is None:
+        return None
+    if isinstance(ts, datetime):
+        if ts.tzinfo is None:
+            return ts.replace(tzinfo=timezone.utc)
+        return ts.astimezone(timezone.utc)
+    if isinstance(ts, str):
+        cleaned = ts.strip()
+        if not cleaned:
+            return None
+        try:
+            dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            return dt
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
 
 
 # Sample evidence records for testing the contract

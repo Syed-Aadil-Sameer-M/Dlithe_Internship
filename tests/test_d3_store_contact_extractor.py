@@ -206,6 +206,23 @@ def test_multiple_phone_formats():
         assert rec.value == expected, f"Value mismatch for {label}"
 
 
+def test_phone_noise_filtering_excludes_currency_symbols():
+    """Verify phone validation rejects strings containing currency symbols: $, ₹, €, £, ¥, %."""
+    extractor = ContactSocialExtractor()
+    for sym in ("$", "₹", "€", "£", "¥", "%"):
+        assert not extractor._is_valid_phone(f"+1 {sym}555-0199")
+        assert not extractor._is_valid_phone(f"{sym}123456789")
+
+    # Verify tel: links with currency noise are rejected
+    for sym in ("$", "₹", "€", "£", "¥", "%"):
+        html = f'<html><body><a href="tel:{sym}123456789">Call Support</a></body></html>'
+        res = extract_contact_and_social(html, source_url="https://example.com")
+        rec = res.get_record("contact.phone")
+        assert rec is not None
+        assert rec.status == EvidenceStatus.NOT_OBSERVED, f"Should not extract phone from tel:{sym}..."
+        assert rec.value is None
+
+
 def test_social_instagram():
     html = """
     <html>

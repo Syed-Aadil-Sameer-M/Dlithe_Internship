@@ -19,6 +19,8 @@ from scraper_detection.schemas.evidence import (
     EvidenceMethod,
     EvidenceRecord,
     EvidenceStatus,
+    map_access_state,
+    parse_iso_timestamp,
 )
 
 
@@ -391,21 +393,17 @@ class PlatformDetector:
         if fetch_ts is None and isinstance(record, dict):
             fetch_ts = record.get("fetch_timestamp")
 
-        observed_at: datetime | None = None
-        if isinstance(fetch_ts, str) and fetch_ts:
-            try:
-                observed_at = datetime.fromisoformat(fetch_ts.replace("Z", "+00:00"))
-            except ValueError:
-                observed_at = None
+        observed_at = parse_iso_timestamp(fetch_ts)
         if observed_at is None:
             observed_at = now
 
-        # Inaccessible / blocked pages yield BLOCKED
-        if access_state_str.strip().lower() != "accessible":
+        # Inaccessible / non-accessible pages yield their preserved status
+        inaccessible_status = map_access_state(access_state)
+        if inaccessible_status is not None:
             evidence = EvidenceRecord(
                 field="technology.ecommerce_platform",
                 value=None,
-                status=EvidenceStatus.BLOCKED,
+                status=inaccessible_status,
                 source_url=source_url,
                 observed_at=observed_at,
                 method=EvidenceMethod.DOM,
@@ -437,22 +435,38 @@ class PlatformDetector:
         """Aggregate platform detection indicators across multiple CrawlRecords (e.g. CrawlBundle)."""
         all_matched_indicators: list[FingerprintIndicator] = []
         best_source_url = ""
-        earliest_time = datetime.now(timezone.utc)
-        all_blocked = True
+        earliest_time: datetime | None = None
+        now = datetime.now(timezone.utc)
         record_count = 0
+        has_accessible = False
+        has_blocked = False
+        has_unavailable = False
+        has_error = False
 
         for rec in records:
             record_count += 1
             access_state = getattr(rec, "access_state", None)
             if access_state is None and isinstance(rec, dict):
                 access_state = rec.get("access_state")
-            access_state_str = (
-                access_state.value
-                if isinstance(access_state, Enum)
-                else str(access_state or "Accessible")
-            )
-            if access_state_str.strip().lower() != "blocked":
-                all_blocked = False
+
+            fetch_ts = getattr(rec, "fetch_timestamp", None)
+            if fetch_ts is None and isinstance(rec, dict):
+                fetch_ts = rec.get("fetch_timestamp")
+
+            rec_dt = parse_iso_timestamp(fetch_ts)
+            if rec_dt is not None:
+                if earliest_time is None or rec_dt < earliest_time:
+                    earliest_time = rec_dt
+
+            inaccessible_status = map_access_state(access_state)
+            if inaccessible_status is None:
+                has_accessible = True
+            elif inaccessible_status == EvidenceStatus.BLOCKED:
+                has_blocked = True
+            elif inaccessible_status == EvidenceStatus.UNAVAILABLE:
+                has_unavailable = True
+            elif inaccessible_status == EvidenceStatus.ERROR:
+                has_error = True
 
             res = self.detect_from_crawl_record(rec)
             if not best_source_url and res.evidence.source_url:
@@ -461,19 +475,29 @@ class PlatformDetector:
             if res.matched_indicators:
                 all_matched_indicators.extend(res.matched_indicators)
 
-        # If all records were blocked and no indicators were found
-        if record_count > 0 and all_blocked and not all_matched_indicators:
-            blocked_evidence = EvidenceRecord(
+        effective_time = earliest_time if earliest_time is not None else now
+
+        # If no records were accessible and no indicators were found, aggregate by priority:
+        # Blocked > Unavailable > Error
+        if record_count > 0 and not has_accessible and not all_matched_indicators:
+            if has_blocked:
+                aggregate_status = EvidenceStatus.BLOCKED
+            elif has_unavailable:
+                aggregate_status = EvidenceStatus.UNAVAILABLE
+            else:
+                aggregate_status = EvidenceStatus.ERROR
+
+            evidence = EvidenceRecord(
                 field="technology.ecommerce_platform",
                 value=None,
-                status=EvidenceStatus.BLOCKED,
+                status=aggregate_status,
                 source_url=best_source_url,
-                observed_at=earliest_time,
+                observed_at=effective_time,
                 method=EvidenceMethod.DOM,
                 confidence=1.0,
             )
             return PlatformDetectionResult(
-                evidence=blocked_evidence,
+                evidence=evidence,
                 platform=None,
                 matched_indicators=[],
                 confidence_breakdown={"platform_scores": {}},
@@ -491,7 +515,7 @@ class PlatformDetector:
         return self._evaluate_platform_scores(
             matched_indicators=deduped_indicators,
             source_url=best_source_url,
-            observed_at=earliest_time,
+            observed_at=effective_time,
         )
 
     def detect_from_crawl_bundle(self, crawl_bundle: Any) -> PlatformDetectionResult:

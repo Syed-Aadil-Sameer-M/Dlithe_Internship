@@ -21,6 +21,8 @@ from scraper_detection.schemas.evidence import (
     EvidenceMethod,
     EvidenceRecord,
     EvidenceStatus,
+    map_access_state,
+    parse_iso_timestamp,
 )
 
 SUPPORTED_CONTACT_FIELDS: tuple[str, ...] = (
@@ -219,23 +221,19 @@ class ContactSocialExtractor:
         if fetch_ts is None and isinstance(record, dict):
             fetch_ts = record.get("fetch_timestamp")
 
-        observed_at: datetime | None = None
-        if isinstance(fetch_ts, str) and fetch_ts:
-            try:
-                observed_at = datetime.fromisoformat(fetch_ts.replace("Z", "+00:00"))
-            except ValueError:
-                observed_at = None
+        observed_at = parse_iso_timestamp(fetch_ts)
         if observed_at is None:
             observed_at = datetime.now(timezone.utc)
 
-        # Inaccessible/blocked records produce BLOCKED status
-        if access_state_str.strip().lower() != "accessible":
+        # Inaccessible / non-accessible records preserve their access status
+        inaccessible_status = map_access_state(access_state)
+        if inaccessible_status is not None:
             records: dict[str, EvidenceRecord] = {}
             for fld in SUPPORTED_CONTACT_FIELDS:
                 records[fld] = EvidenceRecord(
                     field=fld,
                     value=None,
-                    status=EvidenceStatus.BLOCKED,
+                    status=inaccessible_status,
                     source_url=source_url,
                     observed_at=observed_at,
                     method=EvidenceMethod.DOM,
@@ -260,9 +258,13 @@ class ContactSocialExtractor:
         """Aggregate contact details and social links across multiple crawled pages."""
         combined_records: dict[str, EvidenceRecord] = {}
         now = datetime.now(timezone.utc)
-        all_blocked = True
+        earliest_time: datetime | None = None
         record_count = 0
         first_source_url = ""
+        has_accessible = False
+        has_blocked = False
+        has_unavailable = False
+        has_error = False
 
         for fld in SUPPORTED_CONTACT_FIELDS:
             combined_records[fld] = EvidenceRecord(
@@ -280,13 +282,25 @@ class ContactSocialExtractor:
             access_state = getattr(rec, "access_state", None)
             if access_state is None and isinstance(rec, dict):
                 access_state = rec.get("access_state")
-            access_state_str = (
-                access_state.value
-                if isinstance(access_state, Enum)
-                else str(access_state or "Accessible")
-            )
-            if access_state_str.strip().lower() != "blocked":
-                all_blocked = False
+
+            fetch_ts = getattr(rec, "fetch_timestamp", None)
+            if fetch_ts is None and isinstance(rec, dict):
+                fetch_ts = rec.get("fetch_timestamp")
+
+            rec_dt = parse_iso_timestamp(fetch_ts)
+            if rec_dt is not None:
+                if earliest_time is None or rec_dt < earliest_time:
+                    earliest_time = rec_dt
+
+            inaccessible_status = map_access_state(access_state)
+            if inaccessible_status is None:
+                has_accessible = True
+            elif inaccessible_status == EvidenceStatus.BLOCKED:
+                has_blocked = True
+            elif inaccessible_status == EvidenceStatus.UNAVAILABLE:
+                has_unavailable = True
+            elif inaccessible_status == EvidenceStatus.ERROR:
+                has_error = True
 
             src = getattr(rec, "source_url", "") or getattr(rec, "canonical_url", "")
             if not src and isinstance(rec, dict):
@@ -300,14 +314,25 @@ class ContactSocialExtractor:
                 if combined_records[fld].value is None and extracted.is_found(fld):
                     combined_records[fld] = extracted[fld]
 
-        if record_count > 0 and all_blocked:
+        effective_time = earliest_time if earliest_time is not None else now
+
+        # If no records were accessible, aggregate by priority:
+        # Blocked > Unavailable > Error
+        if record_count > 0 and not has_accessible:
+            if has_blocked:
+                aggregate_status = EvidenceStatus.BLOCKED
+            elif has_unavailable:
+                aggregate_status = EvidenceStatus.UNAVAILABLE
+            else:
+                aggregate_status = EvidenceStatus.ERROR
+
             for fld in SUPPORTED_CONTACT_FIELDS:
                 combined_records[fld] = EvidenceRecord(
                     field=fld,
                     value=None,
-                    status=EvidenceStatus.BLOCKED,
+                    status=aggregate_status,
                     source_url=first_source_url,
-                    observed_at=now,
+                    observed_at=effective_time,
                     method=EvidenceMethod.DOM,
                     confidence=self.confidence,
                 )
@@ -315,6 +340,10 @@ class ContactSocialExtractor:
             for fld in SUPPORTED_CONTACT_FIELDS:
                 if not combined_records[fld].source_url:
                     combined_records[fld].source_url = first_source_url
+
+        if earliest_time is not None:
+            for fld in SUPPORTED_CONTACT_FIELDS:
+                combined_records[fld].observed_at = earliest_time
 
         return ExtractedContactSocial(records=combined_records)
 
@@ -515,7 +544,7 @@ class ContactSocialExtractor:
             return False
 
         # Filter out prices or percentages
-        if any(sym in phone_str for sym in ("$", "₹", "€", "£", "%")):
+        if any(sym in phone_str for sym in ("$", "₹", "€", "£", "¥", "%")):
             return False
 
         return True
