@@ -1,3 +1,13 @@
+from scraper_detection.detection.marketing_detector import (
+    MARKETING_KLAVIYO,
+    MARKETING_MAILCHIMP,
+    MARKETING_RULES,
+    MarketingDetectionResult,
+    MarketingDetector,
+    MarketingFingerprintIndicator,
+    MarketingFingerprintRule,
+    detect_marketing_platforms,
+)
 from scraper_detection.detection.platform_detector import (
     FingerprintIndicator,
     PLATFORM_MAGENTO,
@@ -79,6 +89,14 @@ __all__ = [
     "PLATFORM_SHOPIFY",
     "PLATFORM_WOOCOMMERCE",
     "PLATFORM_MAGENTO",
+    "MarketingDetector",
+    "detect_marketing_platforms",
+    "MarketingDetectionResult",
+    "MarketingFingerprintIndicator",
+    "MarketingFingerprintRule",
+    "MARKETING_RULES",
+    "MARKETING_KLAVIYO",
+    "MARKETING_MAILCHIMP",
     "D3ExtractionPipeline",
     "StoreExtractionResult",
     "extract_store_data",

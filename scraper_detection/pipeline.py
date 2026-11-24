@@ -19,6 +19,10 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Iterable, Sequence
 
+from scraper_detection.detection.marketing_detector import (
+    MarketingDetectionResult,
+    MarketingDetector,
+)
 from scraper_detection.detection.platform_detector import (
     PlatformDetectionResult,
     PlatformDetector,
@@ -59,6 +63,7 @@ class StoreExtractionResult:
     store: ExtractedStoreDetails
     contact_social: ExtractedContactSocial
     products: list[ExtractedProduct]
+    marketing: MarketingDetectionResult | None = None
     evidence_records: list[EvidenceRecord] = field(default_factory=list)
 
     def get_evidence(self, field_name: str) -> EvidenceRecord | None:
@@ -101,6 +106,14 @@ class StoreExtractionResult:
                 if "contact.phone" in self.contact_social.records
                 else None
             ),
+            "detected_marketing_platforms": (
+                self.marketing.detected_platforms if self.marketing else []
+            ),
+            "marketing_confidence": (
+                self.marketing.evidence.confidence
+                if self.marketing and self.marketing.evidence
+                else 0.0
+            ),
             "product_count": len(self.products),
             "total_evidence_records": len(self.evidence_records),
         }
@@ -111,6 +124,7 @@ class D3ExtractionPipeline:
 
     def __init__(self) -> None:
         self.platform_detector = PlatformDetector()
+        self.marketing_detector = MarketingDetector()
         self.store_extractor = StoreExtractor()
         self.contact_social_extractor = ContactSocialExtractor()
         self.json_ld_extractor = JSONLDProductExtractor()
@@ -153,15 +167,25 @@ class D3ExtractionPipeline:
         # 4. Run Contact & Social Extraction across records
         cs_result = self.contact_social_extractor.extract_from_crawl_records(records)
 
-        # 5. Run Product Extraction (JSON-LD first, DOM fallback) across accessible records
+        # 5. Run Marketing Platform Detection across records
+        marketing_result = self.marketing_detector.detect_from_crawl_records(records)
+
+        # 6. Run Product Extraction (JSON-LD first, DOM fallback) across accessible records
         all_products = self._extract_products_from_records(records)
 
-        # 6. Assemble canonical EvidenceRecord collection
+        # 7. Assemble canonical EvidenceRecord collection
         evidence_records: list[EvidenceRecord] = []
 
         # Platform evidence
         if platform_result.evidence:
             evidence_records.append(platform_result.evidence)
+
+        # Marketing platform evidence
+        if marketing_result.evidence:
+            evidence_records.append(marketing_result.evidence)
+        for m_rec in marketing_result.records.values():
+            if m_rec != marketing_result.evidence and m_rec not in evidence_records:
+                evidence_records.append(m_rec)
 
         # Store details evidence
         for rec in store_result.records.values():
@@ -189,6 +213,7 @@ class D3ExtractionPipeline:
             store=store_result,
             contact_social=cs_result,
             products=all_products,
+            marketing=marketing_result,
             evidence_records=evidence_records,
         )
 
