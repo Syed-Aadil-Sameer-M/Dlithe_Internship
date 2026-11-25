@@ -11,6 +11,12 @@ from scraper_detection.extraction.dom_product_extractor import (
     normalize_price_and_currency,
     normalize_whitespace,
 )
+from scraper_detection.extraction.observation_extractor import (
+    SUPPORTED_OBSERVATION_FIELDS,
+    ExtractedObservations,
+    ObservationExtractor,
+    extract_observation_signals,
+)
 from scraper_detection.extraction.product_extractor import (
     ExtractedProduct,
     JSONLDProductExtractor,
@@ -42,4 +48,8 @@ __all__ = [
     "ExtractedContactSocial",
     "ContactSocialExtractor",
     "extract_contact_and_social",
+    "SUPPORTED_OBSERVATION_FIELDS",
+    "ExtractedObservations",
+    "ObservationExtractor",
+    "extract_observation_signals",
 ]
