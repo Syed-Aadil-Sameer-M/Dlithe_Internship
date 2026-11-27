@@ -92,6 +92,82 @@ class CrawlBundleContractTests(unittest.TestCase):
         self.assertEqual(r.observation_metadata.observed_form_actions, ["/newsletter/subscribe"])
         self.assertEqual(reconstructed.manifest.total_discovered, 3)
 
+    def test_empty_and_failed_bundles_are_json_serializable(self):
+        empty_bundle = CrawlBundle(
+            base_url="https://example.com",
+            manifest=CrawlManifest(
+                base_url="https://example.com",
+                crawl_start_time="2026-11-20T12:00:00+00:00",
+                crawl_end_time="2026-11-20T12:00:01+00:00",
+            ),
+            crawler_user_agent="DLitheBot/1.0",
+        )
+        empty_data = json.loads(empty_bundle.to_json())
+        self.assertEqual(empty_data["records"], [])
+        self.assertEqual(empty_data["manifest"]["total_discovered"], 0)
+        self.assertEqual(CrawlBundle.from_dict(empty_bundle.to_dict()), empty_bundle)
+
+        blocked_record = CrawlRecord(
+            canonical_url="https://example.com/private",
+            source_url="https://example.com/private",
+            page_type=PageType.PRODUCT,
+            http_status=403,
+            content_type="text/html",
+            access_state=AccessState.BLOCKED,
+            fetch_timestamp="2026-11-20T12:00:02+00:00",
+            rendered_html="<html><body>Forbidden</body></html>",
+            visible_text="Forbidden",
+            access_reason="HTTP Access Denied with status code 403",
+        )
+        failed_record = CrawlRecord(
+            canonical_url="https://example.com/missing",
+            source_url="https://example.com/missing",
+            page_type=PageType.OTHER,
+            http_status=None,
+            content_type=None,
+            access_state=AccessState.ERROR,
+            fetch_timestamp="2026-11-20T12:00:03+00:00",
+            error_message="Browser navigation exception: connection reset",
+        )
+        partial_bundle = CrawlBundle(
+            base_url="https://example.com",
+            records=[blocked_record, failed_record],
+            manifest=CrawlManifest(
+                base_url="https://example.com",
+                total_discovered=3,
+                discovered_urls=[
+                    "https://example.com",
+                    "https://example.com/private",
+                    "https://example.com/missing",
+                ],
+                selected_urls=[
+                    "https://example.com",
+                    "https://example.com/private",
+                    "https://example.com/missing",
+                ],
+                skipped_urls=[{"url": "https://example.com/skipped", "reason": "Page limit"}],
+                failed_urls=[
+                    {"url": "https://example.com/private", "error": "Access blocked: HTTP 403"},
+                    {"url": "https://example.com/missing", "error": "connection reset"},
+                ],
+                crawl_start_time="2026-11-20T12:00:00+00:00",
+                crawl_end_time="2026-11-20T12:00:04+00:00",
+            ),
+            crawler_user_agent="DLitheBot/1.0",
+        )
+
+        partial_data = partial_bundle.to_dict()
+        json.dumps(partial_data)
+        reconstructed = CrawlBundle.from_json(partial_bundle.to_json())
+        self.assertEqual(reconstructed, partial_bundle)
+        self.assertEqual(reconstructed.records[0].access_reason, blocked_record.access_reason)
+        self.assertEqual(reconstructed.records[0].rendered_html, blocked_record.rendered_html)
+        self.assertIsNone(reconstructed.records[1].http_status)
+        self.assertIsNone(reconstructed.records[1].content_type)
+        self.assertEqual(reconstructed.records[1].error_message, failed_record.error_message)
+        self.assertEqual(reconstructed.manifest.skipped_urls[0]["reason"], "Page limit")
+        self.assertEqual(len(reconstructed.manifest.failed_urls), 2)
+
     def test_missing_required_fields_and_malformed_json(self):
         """Regression test: verify deserialization rejects missing required fields and malformed json."""
         # Malformed JSON

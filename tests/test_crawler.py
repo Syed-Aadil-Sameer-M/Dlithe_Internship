@@ -15,7 +15,7 @@ from browser_automation.crawler import (
 )
 from browser_automation.policy import CrawlPolicy, parse_retry_after
 from browser_automation.guard import BaseUrlGuard, UrlValidationResult, FailClosedUrlGuard
-from browser_automation.bundle import AccessState, PageType, TriState
+from browser_automation.bundle import AccessState, CrawlBundle, PageType, TriState
 
 
 class MockTestGuard(BaseUrlGuard):
@@ -383,7 +383,7 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.access_state, AccessState.ERROR)
 
     async def test_crawler_oversized_response_rejected(self):
-        """Regression test: verify oversized Content-Length is rejected."""
+        """Declared oversize is rejected before retry or rendered-content capture."""
         policy = CrawlPolicy(
             respect_robots_txt=False,
             max_response_size_bytes=2048,  # 2 KB limit
@@ -395,24 +395,241 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with crawler.factory:
             await crawler.factory.create_context()
             page = await crawler.factory.create_page()
+            requests = []
+
             async def large_handler(route):
+                requests.append(route.request.url)
                 await route.fulfill(
-                    status=200,
+                    status=503,
                     content_type="text/html",
                     headers={"content-length": "100000"},
                     body=b"<html><body>Large</body></html>",
                 )
+
             await page.route("**/large", large_handler)
+            with patch.object(
+                page, "content", new=AsyncMock(wraps=page.content)
+            ) as content_spy:
+                record, _ = await crawler._crawl_single_page(
+                    page=page,
+                    target_url="https://example.com/large",
+                    page_type=PageType.HOMEPAGE,
+                    base_origin="https://example.com",
+                    total_deadline=time.monotonic() + 30.0,
+                )
+                content_spy.assert_not_awaited()
+
+        self.assertEqual(len(requests), 1)
+        self.assertIsNotNone(record.error_message)
+        self.assertIn("Content-Length", str(record.error_message))
+        self.assertEqual(record.access_state, AccessState.ERROR)
+        self.assertIn("response size limit", record.access_reason.lower())
+        self.assertEqual(record.rendered_html, "")
+
+    async def test_rendered_html_at_or_below_limit_is_accepted(self):
+        body = (
+            "<html><body><main>"
+            + ("Store offers and product information. " * 35)
+            + "</main></body></html>"
+        ).encode()
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(
+                respect_robots_txt=False,
+                max_response_size_bytes=4096,
+                polite_delay_seconds=0.0,
+                post_load_settle_seconds=0.0,
+            ),
+            url_guard=MockTestGuard(),
+        )
+
+        async with crawler.factory:
+            await crawler.factory.create_context()
+            page = await crawler.factory.create_page()
+
+            async def page_handler(route):
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body=body,
+                )
+
+            await page.route("**/boundary", page_handler)
             record, _ = await crawler._crawl_single_page(
                 page=page,
-                target_url="https://example.com/large",
-                page_type=PageType.HOMEPAGE,
+                target_url="https://example.com/boundary",
+                page_type=PageType.PRODUCT,
                 base_origin="https://example.com",
                 total_deadline=time.monotonic() + 30.0,
             )
+            rendered_size = len(record.rendered_html.encode("utf-8"))
+            self.assertGreaterEqual(rendered_size, 1024)
 
-        self.assertIsNotNone(record.error_message)
-        self.assertIn("exceeded maximum", str(record.error_message))
+            for configured_limit in (rendered_size + 1, rendered_size):
+                with self.subTest(configured_limit=configured_limit):
+                    crawler.policy = CrawlPolicy(
+                        respect_robots_txt=False,
+                        max_response_size_bytes=configured_limit,
+                        polite_delay_seconds=0.0,
+                        post_load_settle_seconds=0.0,
+                    )
+                    boundary_record, _ = await crawler._crawl_single_page(
+                        page=page,
+                        target_url="https://example.com/boundary",
+                        page_type=PageType.PRODUCT,
+                        base_origin="https://example.com",
+                        total_deadline=time.monotonic() + 30.0,
+                    )
+                    self.assertEqual(
+                        boundary_record.access_state, AccessState.ACCESSIBLE
+                    )
+                    self.assertEqual(
+                        len(boundary_record.rendered_html.encode("utf-8")),
+                        rendered_size,
+                    )
+
+    async def test_chunked_oversize_preserves_partial_crawl_and_manifest(self):
+        sent_body_bytes = []
+        expected_large_body = (
+            b"<html><body><main>"
+            + (b"Large product content " * 100)
+            + b"</main></body></html>"
+        )
+
+        class ChunkedStoreHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/":
+                    body = (
+                        b'<html><body><main>Store home</main>'
+                        b'<a href="/products/large">Large product</a>'
+                        b'<a href="/contact">Contact</a>'
+                        b'<a href="https://external.example/skip">External link</a>'
+                        b'</body></html>'
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/products/large":
+                    body = expected_large_body
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    for offset in range(0, len(body), 256):
+                        chunk = body[offset : offset + 256]
+                        self.wfile.write(
+                            f"{len(chunk):X}\r\n".encode("ascii")
+                            + chunk
+                            + b"\r\n"
+                        )
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    sent_body_bytes.append(len(body))
+                    return
+
+                body = b"<html><body><main>Contact our store team.</main></body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), ChunkedStoreHandler
+        )
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            crawler = SafeCrawler(
+                policy=CrawlPolicy(
+                    respect_robots_txt=False,
+                    max_response_size_bytes=1024,
+                    max_pages=3,
+                    polite_delay_seconds=0.0,
+                    post_load_settle_seconds=0.0,
+                ),
+                url_guard=LoopbackTestGuard(),
+            )
+            bundle = await crawler.crawl_site(
+                f"http://127.0.0.1:{server.server_port}"
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            server_thread.join(timeout=2.0)
+
+        large_record = next(
+            record
+            for record in bundle.records
+            if record.source_url.endswith("/products/large")
+        )
+        contact_record = next(
+            record
+            for record in bundle.records
+            if record.source_url.endswith("/contact")
+        )
+        self.assertEqual(sent_body_bytes, [len(expected_large_body)])
+        self.assertNotIn("content-length", large_record.provisional_response_headers)
+        self.assertEqual(large_record.access_state, AccessState.ERROR)
+        self.assertIn("Rendered HTML size", str(large_record.error_message))
+        self.assertIn("response size limit", large_record.access_reason.lower())
+        self.assertEqual(large_record.rendered_html, "")
+        self.assertEqual(contact_record.access_state, AccessState.ACCESSIBLE)
+        self.assertEqual(len(bundle.records), 3)
+        self.assertEqual(
+            bundle.manifest.selected_urls,
+            [
+                f"http://127.0.0.1:{server.server_port}/",
+                f"http://127.0.0.1:{server.server_port}/products/large",
+                f"http://127.0.0.1:{server.server_port}/contact",
+            ],
+        )
+        self.assertEqual(bundle.manifest.base_url, bundle.base_url)
+        self.assertEqual(len(bundle.manifest.failed_urls), 1)
+        self.assertEqual(bundle.manifest.total_discovered, 3)
+        self.assertEqual(
+            bundle.manifest.discovered_urls,
+            [
+                f"http://127.0.0.1:{server.server_port}/",
+                f"http://127.0.0.1:{server.server_port}/contact",
+                f"http://127.0.0.1:{server.server_port}/products/large",
+            ],
+        )
+        crawl_start = datetime.fromisoformat(bundle.manifest.crawl_start_time)
+        crawl_end = datetime.fromisoformat(bundle.manifest.crawl_end_time)
+        self.assertIsNotNone(crawl_start.tzinfo)
+        self.assertIsNotNone(crawl_end.tzinfo)
+        self.assertGreaterEqual(crawl_end, crawl_start)
+        self.assertEqual(bundle.crawler_user_agent, crawler.policy.user_agent)
+        self.assertTrue(
+            bundle.manifest.failed_urls[0]["url"].endswith("/products/large")
+        )
+        self.assertIn(
+            "response size limit",
+            bundle.manifest.failed_urls[0]["error"].lower(),
+        )
+        self.assertEqual(
+            bundle.manifest.skipped_urls,
+            [
+                {
+                    "url": "https://external.example/skip",
+                    "reason": "Cross-origin link disallowed by same-site policy",
+                }
+            ],
+        )
+        serialized_bundle = bundle.to_json()
+        restored_bundle = CrawlBundle.from_json(serialized_bundle)
+        self.assertEqual(restored_bundle, bundle)
+        self.assertNotIn(
+            "https://external.example/skip",
+            [record.source_url for record in restored_bundle.records],
+        )
 
     async def test_post_load_settle_captures_late_rendered_content(self):
         policy = CrawlPolicy(

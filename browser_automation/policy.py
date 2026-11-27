@@ -166,8 +166,19 @@ class CrawlPolicy:
             raise ValueError(f"max_pages must be at least 1, got {self.max_pages}")
         if self.max_redirects < 0:
             raise ValueError(f"max_redirects must be non-negative, got {self.max_redirects}")
-        if self.max_response_size_bytes < 1024:
-            raise ValueError(f"max_response_size_bytes must be at least 1024 bytes, got {self.max_response_size_bytes}")
+        if (
+            isinstance(self.max_response_size_bytes, bool)
+            or not isinstance(self.max_response_size_bytes, int)
+        ):
+            raise ValueError(
+                "max_response_size_bytes must be an integer, "
+                f"got {self.max_response_size_bytes!r}"
+            )
+        if not 1024 <= self.max_response_size_bytes <= 100 * 1024 * 1024:
+            raise ValueError(
+                "max_response_size_bytes must be between 1024 and "
+                f"{100 * 1024 * 1024} bytes, got {self.max_response_size_bytes}"
+            )
         if self.max_scroll_attempts < 0:
             raise ValueError(f"max_scroll_attempts must be non-negative, got {self.max_scroll_attempts}")
         if self.max_scroll_attempts > 2:

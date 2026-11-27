@@ -43,3 +43,21 @@ second by default). A 429 pauses further requests to that origin for the
 bounded server-provided or backoff delay. Unrelated origins have independent
 pacing state. Robots.txt retrieval is not retried and retains its configured
 fail-closed behavior.
+
+## Browser automation: response-size limits
+
+`CrawlPolicy.max_response_size_bytes` defaults to 5 MiB and accepts integer
+limits from 1 KiB through 100 MiB. A valid declared `Content-Length` over the
+limit is rejected before the crawler retries a transient HTTP status or asks
+Playwright for rendered page content. Rendered HTML is also measured in UTF-8
+bytes; content exactly at the limit is accepted, and oversized HTML is not
+stored in the returned `CrawlRecord`. Response-size errors are recorded as
+page errors without discarding successful records from other pages.
+
+This is not strict streaming protection. `page.goto()` completes navigation
+before Python can inspect its response headers, and Playwright's `page.content()`
+returns the complete rendered DOM before its actual size can be measured.
+Robots retrieval likewise uses Playwright's buffered API request. These checks
+prevent oversized HTML from being retained as a valid crawl record and catch
+missing or misleading lengths in rendered output, but they do not cap peak
+browser/Python memory or network transfer for those bodies.

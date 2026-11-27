@@ -105,6 +105,34 @@ def parse_and_validate_media_type(raw_content_type: str | None) -> tuple[bool, s
     return media_type in ALLOWED_MEDIA_TYPES, media_type
 
 
+def _enforce_declared_response_size(
+    headers: Any,
+    max_response_size_bytes: int,
+    response_label: str = "Response",
+) -> None:
+    """Reject a response whose valid Content-Length exceeds the configured limit."""
+    raw_length = headers.get("content-length")
+    if raw_length is None:
+        return
+
+    raw_length = raw_length.strip()
+    if not raw_length or not raw_length.isascii() or not raw_length.isdecimal():
+        logger.warning("Malformed Content-Length header encountered: %s", raw_length)
+        return
+
+    try:
+        content_length = int(raw_length)
+    except ValueError:
+        logger.warning("Malformed Content-Length header encountered: %s", raw_length)
+        return
+
+    if content_length > max_response_size_bytes:
+        raise ResourceLimitExceededError(
+            f"{response_label} Content-Length ({content_length} bytes) exceeded "
+            f"maximum ({max_response_size_bytes} bytes)"
+        )
+
+
 class SafeCrawler:
     """Safe crawler orchestrating deterministic navigation, policy enforcement, and bundle production."""
 
@@ -229,17 +257,11 @@ class SafeCrawler:
                         continue
 
                     if status == 200:
-                        content_len_hdr = response.headers.get("content-length")
-                        if content_len_hdr:
-                            try:
-                                if int(content_len_hdr) > self.policy.max_response_size_bytes:
-                                    self.robots_policy.record_fetch_failure(
-                                        origin,
-                                        f"Robots.txt Content-Length ({content_len_hdr} bytes) exceeded limit",
-                                    )
-                                    return
-                            except ValueError:
-                                pass
+                        _enforce_declared_response_size(
+                            response.headers,
+                            self.policy.max_response_size_bytes,
+                            "Robots.txt",
+                        )
 
                         raw_body = await response.body()
                         if len(raw_body) > self.policy.max_response_size_bytes:
@@ -537,6 +559,11 @@ class SafeCrawler:
                     timeout=int(min(self.policy.page_timeout_seconds, remaining) * 1000),
                     wait_until="domcontentloaded",
                 )
+                if response is not None:
+                    _enforce_declared_response_size(
+                        response.headers,
+                        self.policy.max_response_size_bytes,
+                    )
                 if response is None or response.status not in RETRYABLE_HTTP_STATUSES:
                     break
 
@@ -599,18 +626,6 @@ class SafeCrawler:
                         "Only 'text/html' and 'application/xhtml+xml' page responses permitted."
                     )
 
-                # Response size verification (declared Content-Length)
-                raw_len = headers.get("content-length")
-                if raw_len:
-                    try:
-                        content_len = int(raw_len)
-                        if content_len > self.policy.max_response_size_bytes:
-                            raise ResourceLimitExceededError(
-                                f"Declared Content-Length ({content_len} bytes) exceeded maximum ({self.policy.max_response_size_bytes} bytes)"
-                            )
-                    except ValueError:
-                        logger.warning(f"Malformed Content-Length header encountered: {raw_len}")
-
             readiness_started = time.monotonic()
             settle_budget = total_deadline - readiness_started
             if settle_budget <= 0:
@@ -629,13 +644,13 @@ class SafeCrawler:
 
             # Grab content
             html = await page.content()
-            visible_text = await page.inner_text("body")
-
-            # Check rendered HTML size against budget
-            if len(html.encode("utf-8")) > self.policy.max_response_size_bytes:
+            rendered_size_bytes = len(html.encode("utf-8"))
+            if rendered_size_bytes > self.policy.max_response_size_bytes:
                 raise ResourceLimitExceededError(
-                    f"Rendered HTML size ({len(html.encode('utf-8'))} bytes) exceeded maximum ({self.policy.max_response_size_bytes} bytes)"
+                    f"Rendered HTML size ({rendered_size_bytes} bytes) exceeded "
+                    f"maximum ({self.policy.max_response_size_bytes} bytes)"
                 )
+            visible_text = await page.inner_text("body")
 
             # Check remaining budget before DOM inspection
             inspection_rem = total_deadline - time.monotonic()
@@ -693,13 +708,20 @@ class SafeCrawler:
         except Exception as e:
             error_msg = str(e)
             logger.warning(f"Error crawling {target_url}: {e}")
-            access_state, access_reason = classify_access_state(
-                http_status=http_status,
-                rendered_html=html,
-                visible_text=visible_text,
-                final_url=target_url,
-                error=e,
-            )
+            if isinstance(e, ResourceLimitExceededError):
+                error_msg = f"Response size limit exceeded: {e}"
+                html = ""
+                visible_text = ""
+                access_state = AccessState.ERROR
+                access_reason = error_msg
+            else:
+                access_state, access_reason = classify_access_state(
+                    http_status=http_status,
+                    rendered_html=html,
+                    visible_text=visible_text,
+                    final_url=target_url,
+                    error=e,
+                )
             # If inspection failed due to error, metadata is marked unknown
             observation = ObservationMetadata(
                 newsletter_form=TriState.UNKNOWN,
