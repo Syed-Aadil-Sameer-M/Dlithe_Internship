@@ -1,109 +1,124 @@
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import AppShell from './components/layout/AppShell.jsx';
+import SearchBar from './components/common/SearchBar.jsx';
+import ThemeToggle from './components/common/ThemeToggle.jsx';
+import {
+  IconCpu,
+  IconFileText,
+  IconHome,
+  IconPackage,
+  IconShield,
+  IconStore,
+} from './components/common/Icons.jsx';
+import { ResearchProvider } from './context/ResearchContext.jsx';
+import useResearch from './hooks/useResearch.js';
+import DashboardPage from './pages/dashboard/DashboardPage.jsx';
+import StoreProfilePage from './pages/store-profile/StoreProfilePage.jsx';
+import ProductsPage from './pages/products/ProductsPage.jsx';
+import PlatformTechPage from './pages/platform-tech/PlatformTechPage.jsx';
+import EvidenceContactsPage from './pages/evidence-contacts/EvidenceContactsPage.jsx';
+import ExportsReportsPage from './pages/exports-reports/ExportsReportsPage.jsx';
 
-import { useState } from "react";
-import "./styles.css";
-import { mockStoreProfile } from "./services/mockApi";
-import ResearchStatus from "./components/ResearchStatus";
+const APP_NAME = 'Store Research Tool';
 
-function App() {
-  const [storeInput, setStoreInput] = useState("");
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState(null);
+const NAV_ITEMS = [
+  { id: 'dashboard', path: '/dashboard', label: 'Dashboard', icon: IconHome },
+  { id: 'store-profile', path: '/store-profile', label: 'Store Profile', icon: IconStore },
+  { id: 'products', path: '/products', label: 'Products', icon: IconPackage },
+  { id: 'platform-tech', path: '/platform-tech', label: 'Platform & Tech', icon: IconCpu },
+  { id: 'evidence-contacts', path: '/evidence-contacts', label: 'Evidence & Contacts', icon: IconShield },
+  { id: 'reports', path: '/reports', label: 'Exports & Reports', icon: IconFileText },
+];
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+function getPageTitle(pathname) {
+  switch (pathname) {
+    case '/store-profile':
+      return 'Store Profile';
+    case '/products':
+      return 'Products & Pricing';
+    case '/platform-tech':
+      return 'Platform & Technology';
+    case '/evidence-contacts':
+      return 'Evidence & Contacts';
+    case '/reports':
+      return 'Reports & Exports';
+    case '/dashboard':
+    default:
+      return 'Store Research Dashboard';
+  }
+}
 
-    if (!storeInput.trim()) {
-      setError("Please enter a store name or website URL.");
-      setResult(null);
-      return;
-    }
+function MainLayout() {
+  const location = useLocation();
+  const {
+    storeInput,
+    setStoreInput,
+    error,
+    setError,
+    loading,
+    handleSearch,
+    theme,
+    toggleTheme,
+    result,
+  } = useResearch();
 
-    setError("");
-    setResult(null);
-    setLoading(true);
+  const pageTitle = getPageTitle(location.pathname);
 
-    try {
-      // TEMPORARY: Using illustrative mock data.
-      // Replace this with the actual API call after DEV1
-      // shares the confirmed API contract.
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+  // Add badge indication to nav items if there is active research data
+  const navItemsWithBadges = NAV_ITEMS.map((item) => {
+    if (item.id === 'dashboard') return item;
+    return {
+      ...item,
+      badge: !result ? 'No Data' : undefined,
+    };
+  });
 
-      setResult({
-        ...mockStoreProfile,
-        storeUrl: storeInput.trim(),
-      });
-    } catch {
-      setError("Something went wrong. Please try again.");
-    } finally {
-      setLoading(false);
-    }
-  };
+  const headerActions = (
+    <>
+      <SearchBar
+        id="header-search"
+        compact
+        placeholder="Quick store search..."
+        buttonLabel="Search"
+        value={storeInput}
+        onChange={(e) => {
+          setStoreInput(e.target.value);
+          if (error) setError('');
+        }}
+        onSubmit={handleSearch}
+        loading={loading}
+      />
+      <ThemeToggle theme={theme} onToggle={toggleTheme} />
+    </>
+  );
 
   return (
-    <div className="app">
-      <header className="header">
-        <h1>Store Research Tool</h1>
-        <p>Smart insights for e-commerce store research</p>
-      </header>
-
-      <main className="main-container">
-        <section className="search-card">
-          <h2>Research an E-Commerce Store</h2>
-
-          <p>
-            Enter a store name or website URL to discover
-            useful information about the store.
-          </p>
-
-          <form onSubmit={handleSubmit}>
-            <label htmlFor="storeInput">
-              Store Name or Website URL
-            </label>
-
-            <input
-              id="storeInput"
-              type="text"
-              placeholder="Example: https://example.com"
-              value={storeInput}
-              onChange={(e) => {
-                setStoreInput(e.target.value);
-                setError("");
-                setResult(null);
-              }}
-            />
-
-            {error && <p className="error">{error}</p>}
-
-            <button type="submit" disabled={loading}>
-              {loading ? "Researching..." : "Research Store"}
-            </button>
-          </form>
-
-          <ResearchStatus
-  status={loading ? "crawling" : result?.status || "idle"}
-/>
-
-{result && (
-  <div className="result-message">
-    <h3>Mock Research Completed</h3>
-    <p><strong>Store:</strong> {result.storeName}</p>
-    <p><strong>URL:</strong> {result.storeUrl}</p>
-    <p><strong>Status:</strong> {result.status}</p>
-    <p>{result.message}</p>
-    <small>
-      This is temporary sample data, not actual store research.
-        </small>
-      </div>
-      )}
-        </section>
-      </main>
-
-      <footer>
-        <p>Store Research Tool | E-Commerce Intelligence</p>
-      </footer>
-    </div>
+    <AppShell
+      appName={APP_NAME}
+      pageTitle={pageTitle}
+      navItems={navItemsWithBadges}
+      headerActions={headerActions}
+    />
   );
 }
 
-export default App;
+export default function App() {
+  return (
+    <ResearchProvider>
+      <BrowserRouter>
+        <Routes>
+          <Route element={<MainLayout />}>
+            <Route index element={<Navigate to="/dashboard" replace />} />
+            <Route path="dashboard" element={<DashboardPage />} />
+            <Route path="store-profile" element={<StoreProfilePage />} />
+            <Route path="products" element={<ProductsPage />} />
+            <Route path="platform-tech" element={<PlatformTechPage />} />
+            <Route path="evidence-contacts" element={<EvidenceContactsPage />} />
+            <Route path="reports" element={<ExportsReportsPage />} />
+            <Route path="*" element={<Navigate to="/dashboard" replace />} />
+          </Route>
+        </Routes>
+      </BrowserRouter>
+    </ResearchProvider>
+  );
+}
