@@ -1,0 +1,65 @@
+.dashboard-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.overview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.overview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  cursor: pointer;
+  transition: all 0.15s ease-in-out;
+}
+
+.overview-card:hover {
+  border-color: var(--color-primary);
+  background-color: var(--color-surface-muted);
+  transform: translateY(-1px);
+}
+
+.overview-card__header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.overview-card__icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--color-primary-text);
+}
+
+.overview-card__label {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--color-text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.overview-card__val {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-text);
+  margin: 0;
+  word-break: break-word;
+}
+
+.overview-card__link {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-primary-text);
+  margin-top: auto;
+}
