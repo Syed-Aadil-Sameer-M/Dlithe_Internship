@@ -352,7 +352,7 @@ def test_discount_code_with_visible_code():
 
 
 def test_promotional_popup_without_discount_details():
-    """Verify promotional popup without discount details preserves distinction."""
+    """Verify promotional popup alone does NOT invent a discount offer or amount."""
     extractor = ObservationExtractor()
     obs = ObservationMetadata(
         promotional_popup=TriState.OBSERVED,
@@ -361,13 +361,22 @@ def test_promotional_popup_without_discount_details():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    # Offer is preserved as general observed popup
+    # Popup/modal evidence is distinct and preserved as FOUND
+    rec_popup = res.get_record("signup.popup")
+    assert rec_popup is not None
+    assert rec_popup.status == EvidenceStatus.FOUND
+    assert res.popup_signup_observed is True
+
+    # Discount offer is NOT fabricated as FOUND when popup lacks discount evidence
     rec_offer = res.get_record("promotion.discount_offer")
-    assert rec_offer.status == EvidenceStatus.FOUND
-    assert "specific terms not parsed" in str(rec_offer.value)
+    assert rec_offer is not None
+    assert rec_offer.status == EvidenceStatus.UNVERIFIED
+    assert rec_offer.value is None
+    assert res.discount_offer is None
 
     # Code is NOT fabricated
     rec_code = res.get_record("promotion.discount_code")
+    assert rec_code is not None
     assert rec_code.status == EvidenceStatus.NOT_OBSERVED
     assert rec_code.value is None
 
@@ -473,11 +482,11 @@ def test_source_url_and_timestamp_propagation():
 
 
 def test_inaccessible_records_preserve_access_states():
-    """Verify inaccessible records yield Blocked > Unavailable > Error."""
+    """Verify inaccessible records yield Blocked > Unavailable > Error and preserve provenance."""
     extractor = ObservationExtractor()
     blocked_rec = CrawlRecord(
-        canonical_url="https://store.example.com",
-        source_url="https://store.example.com",
+        canonical_url="https://store.example.com/blocked",
+        source_url="https://store.example.com/blocked",
         page_type=PageType.HOMEPAGE,
         access_state=AccessState.BLOCKED,
         fetch_timestamp="2026-11-25T10:00:00Z",
@@ -489,20 +498,233 @@ def test_inaccessible_records_preserve_access_states():
         access_state=AccessState.UNAVAILABLE,
         fetch_timestamp="2026-11-25T10:05:00Z",
     )
+    error_rec = CrawlRecord(
+        canonical_url="https://store.example.com/error",
+        source_url="https://store.example.com/error",
+        page_type=PageType.OTHER,
+        access_state=AccessState.ERROR,
+        fetch_timestamp="2026-11-25T10:10:00Z",
+    )
 
     # Single-record preservation
     single_res = extractor.extract_from_crawl_record(blocked_rec)
     for fld in SUPPORTED_OBSERVATION_FIELDS:
         assert single_res.records[fld].status == EvidenceStatus.BLOCKED
+        assert single_res.records[fld].source_url == "https://store.example.com/blocked"
 
     # Aggregate priority: Blocked > Unavailable
     bundle_res = extractor.extract_from_crawl_records([unavailable_rec, blocked_rec])
     for fld in SUPPORTED_OBSERVATION_FIELDS:
         assert bundle_res.records[fld].status == EvidenceStatus.BLOCKED
+        assert bundle_res.records[fld].source_url == "https://store.example.com/blocked"
+        assert bundle_res.records[fld].observed_at == datetime(2026, 11, 25, 10, 0, 0, tzinfo=timezone.utc)
+
+    # Aggregate priority: Unavailable > Error
+    unavail_res = extractor.extract_from_crawl_records([error_rec, unavailable_rec])
+    for fld in SUPPORTED_OBSERVATION_FIELDS:
+        assert unavail_res.records[fld].status == EvidenceStatus.UNAVAILABLE
+        assert unavail_res.records[fld].source_url == "https://store.example.com/about"
+
+    # All Error -> ERROR
+    err_res = extractor.extract_from_crawl_records([error_rec])
+    for fld in SUPPORTED_OBSERVATION_FIELDS:
+        assert err_res.records[fld].status == EvidenceStatus.ERROR
+        assert err_res.records[fld].source_url == "https://store.example.com/error"
 
 
 # ============================================================================
-# 6. Pipeline Integration Tests
+# 6. D2 extra_signals, Visible Evidence & Negative Guardrail Tests
+# ============================================================================
+
+def test_d2_scroll_observation_does_not_cause_false_positives():
+    """Verify D2's scroll_observation metadata does not trigger keyword matches."""
+    extractor = ObservationExtractor()
+    obs = ObservationMetadata(
+        newsletter_form=TriState.NOT_OBSERVED,
+        email_input=TriState.OBSERVED,
+        phone_input=TriState.OBSERVED,
+        promotional_popup=TriState.NOT_OBSERVED,
+        dialog_modal=TriState.OBSERVED,
+        cookie_banner=TriState.OBSERVED,
+        observed_input_labels=["Email", "Phone", "Accept cookies"],
+        extra_signals={
+            "scroll_observation": {
+                "scroll_attempts": 2,
+                "rechecks_completed": 2,
+                "recheck_delay_ms": 250,
+                "window_complete": True,
+                "signals": {
+                    "newsletter_form": "not_observed_within_window",
+                    "email_input": "observed_before_scroll",
+                    "phone_input": "observed_before_scroll",
+                    "promotional_popup": "not_observed_within_window",
+                    "dialog_modal": "observed_before_scroll",
+                    "cookie_banner": "observed_before_scroll",
+                },
+            }
+        },
+    )
+    res = extractor.extract_from_observation_metadata(
+        obs, source_url="https://store.example.com"
+    )
+    assert res.get_record("signup.email").status == EvidenceStatus.UNVERIFIED
+    assert res.get_record("signup.sms").status == EvidenceStatus.UNVERIFIED
+    assert res.get_record("signup.popup").status == EvidenceStatus.NOT_OBSERVED
+    assert res.get_record("promotion.discount_offer").status == EvidenceStatus.NOT_OBSERVED
+    assert res.get_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
+
+
+def test_unknown_states_across_all_observation_fields():
+    """Verify UNKNOWN TriState and incomplete scroll_observation never collapse to NOT_OBSERVED."""
+    extractor = ObservationExtractor()
+    obs = ObservationMetadata(
+        newsletter_form=TriState.UNKNOWN,
+        email_input=TriState.UNKNOWN,
+        phone_input=TriState.UNKNOWN,
+        promotional_popup=TriState.UNKNOWN,
+        dialog_modal=TriState.UNKNOWN,
+    )
+    res = extractor.extract_from_observation_metadata(
+        obs, source_url="https://store.example.com"
+    )
+    for fld in SUPPORTED_OBSERVATION_FIELDS:
+        rec = res.get_record(fld)
+        assert rec is not None
+        assert rec.status == EvidenceStatus.UNVERIFIED
+        assert rec.status != EvidenceStatus.NOT_OBSERVED
+        assert rec.value is None
+
+    # Incomplete D2 scroll_observation window signal
+    obs_incomplete = ObservationMetadata(
+        newsletter_form=TriState.NOT_OBSERVED,
+        promotional_popup=TriState.NOT_OBSERVED,
+        extra_signals={
+            "scroll_observation": {
+                "window_complete": False,
+                "signals": {
+                    "newsletter_form": "unknown",
+                    "promotional_popup": "unknown",
+                },
+            }
+        },
+    )
+    res_inc = extractor.extract_from_observation_metadata(
+        obs_incomplete, source_url="https://store.example.com"
+    )
+    assert res_inc.get_record("signup.email").status == EvidenceStatus.UNVERIFIED
+    assert res_inc.get_record("signup.popup").status == EvidenceStatus.UNVERIFIED
+
+
+def test_visible_page_evidence_discount_and_currency_offers():
+    """Verify visible_text and popup HTML in CrawlRecord yield supported discount offers."""
+    extractor = ObservationExtractor()
+    rec = CrawlRecord(
+        canonical_url="https://store.example.com/",
+        source_url="https://store.example.com/",
+        page_type=PageType.HOMEPAGE,
+        access_state=AccessState.ACCESSIBLE,
+        fetch_timestamp="2026-12-01T10:00:00Z",
+        rendered_html='<div class="popup"><h2>Get $20 off your first order</h2><p>Use code SAVE20</p></div>',
+        visible_text="Get $20 off your first order. Use code SAVE20.",
+        observation_metadata=ObservationMetadata(
+            promotional_popup=TriState.OBSERVED,
+            newsletter_form=TriState.OBSERVED,
+            observed_input_labels=["Email"],
+        ),
+    )
+    res = extractor.extract_from_crawl_record(rec)
+    offer_rec = res.get_record("promotion.discount_offer")
+    code_rec = res.get_record("promotion.discount_code")
+    assert offer_rec.status == EvidenceStatus.FOUND
+    assert "$20 off your first order" in str(offer_rec.value)
+    assert code_rec.status == EvidenceStatus.FOUND
+    assert code_rec.value == "SAVE20"
+
+
+def test_negative_cases_prevent_unsupported_claims():
+    """Verify product sale badges, negated copy, and non-promo codes are rejected."""
+    extractor = ObservationExtractor()
+
+    # 1. Product sale badge on a product page without promotional popup
+    product_rec = CrawlRecord(
+        canonical_url="https://store.example.com/products/jacket",
+        source_url="https://store.example.com/products/jacket",
+        page_type=PageType.PRODUCT,
+        access_state=AccessState.ACCESSIBLE,
+        fetch_timestamp="2026-12-01T10:00:00Z",
+        rendered_html='<div class="product-card"><span class="discount-badge">Save $51!</span></div>',
+        visible_text="Winter Jacket Save $51! Postal code 90210. Status code 200.",
+        observation_metadata=ObservationMetadata(
+            promotional_popup=TriState.NOT_OBSERVED,
+        ),
+    )
+    prod_obs = extractor.extract_from_crawl_record(product_rec)
+    assert prod_obs.get_record("promotion.discount_offer").status == EvidenceStatus.NOT_OBSERVED
+    assert prod_obs.get_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
+
+    # 2. Negated discount / SMS phrasing & non-promo code words
+    neg_rec = CrawlRecord(
+        canonical_url="https://store.example.com/",
+        source_url="https://store.example.com/",
+        page_type=PageType.HOMEPAGE,
+        access_state=AccessState.ACCESSIBLE,
+        fetch_timestamp="2026-12-01T10:00:00Z",
+        visible_text="We do not offer any discounts or promo codes. QR code scanner. Country code USA.",
+        observation_metadata=ObservationMetadata(
+            phone_input=TriState.OBSERVED,
+            observed_input_labels=["No SMS updates available", "Postal code 10001"],
+        ),
+    )
+    neg_obs = extractor.extract_from_crawl_record(neg_rec)
+    assert neg_obs.get_record("signup.sms").status == EvidenceStatus.UNVERIFIED
+    assert neg_obs.get_record("promotion.discount_offer").status == EvidenceStatus.NOT_OBSERVED
+    assert neg_obs.get_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
+
+    # 3. Cookie dialog containing "save" or "off" must not become signup.popup FOUND
+    cookie_modal_obs = ObservationMetadata(
+        promotional_popup=TriState.NOT_OBSERVED,
+        dialog_modal=TriState.OBSERVED,
+        cookie_banner=TriState.OBSERVED,
+        observed_input_labels=["Save cookie preferences", "Turn off optional cookies"],
+        extra_signals={"code": "scanner"},
+    )
+    cookie_res = extractor.extract_from_observation_metadata(
+        cookie_modal_obs, source_url="https://store.example.com/"
+    )
+    assert cookie_res.get_record("signup.popup").status == EvidenceStatus.NOT_OBSERVED
+    assert cookie_res.get_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
+
+    # 4. Collection page product-card sale text without popup is not treated as store promo
+    collection_rec = CrawlRecord(
+        canonical_url="https://store.example.com/collections/all",
+        source_url="https://store.example.com/collections/all",
+        page_type=PageType.COLLECTION,
+        access_state=AccessState.ACCESSIBLE,
+        fetch_timestamp="2026-12-01T10:00:00Z",
+        visible_text="Jacket Save $20 Shorts 10% off",
+        observation_metadata=ObservationMetadata(promotional_popup=TriState.NOT_OBSERVED),
+    )
+    col_obs = extractor.extract_from_crawl_record(collection_rec)
+    assert col_obs.get_record("promotion.discount_offer").status == EvidenceStatus.NOT_OBSERVED
+
+    # 5. Offer with "no promo code needed" keeps offer FOUND and code NOT_OBSERVED
+    auto_offer_rec = CrawlRecord(
+        canonical_url="https://store.example.com/",
+        source_url="https://store.example.com/",
+        page_type=PageType.HOMEPAGE,
+        access_state=AccessState.ACCESSIBLE,
+        fetch_timestamp="2026-12-01T10:00:00Z",
+        visible_text="20% off sitewide — no promo code needed!",
+        observation_metadata=ObservationMetadata(promotional_popup=TriState.OBSERVED),
+    )
+    auto_obs = extractor.extract_from_crawl_record(auto_offer_rec)
+    assert auto_obs.get_record("promotion.discount_offer").status == EvidenceStatus.FOUND
+    assert "20% off" in str(auto_obs.get_record("promotion.discount_offer").value)
+    assert auto_obs.get_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
+
+
+# ============================================================================
+# 7. Pipeline Integration Tests
 # ============================================================================
 
 def test_pipeline_integration_with_observation_mapping():

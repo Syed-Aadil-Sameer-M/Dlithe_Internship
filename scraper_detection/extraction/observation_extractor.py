@@ -24,6 +24,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Iterable, Sequence
 
+from bs4 import BeautifulSoup
+
 from scraper_detection.schemas.evidence import (
     EvidenceMethod,
     EvidenceRecord,
@@ -40,6 +42,13 @@ SUPPORTED_OBSERVATION_FIELDS: tuple[str, ...] = (
     "promotion.discount_code",
 )
 
+# Diagnostic keys inside D2 ObservationMetadata.extra_signals that must NEVER
+# be treated as positive keyword evidence for signup/SMS/popup inference.
+DIAGNOSTIC_EXTRA_KEYS: frozenset[str] = frozenset({
+    "scroll_observation",
+    "inspection_error",
+})
+
 # Regex patterns for newsletter / email signup context
 NEWSLETTER_KEYWORDS = re.compile(
     r"\b(?:newsletter|subscribe|subscription|mailing\s*list|sign\s*up\s*for\s*(?:updates|email|deals|vip|news)|get\s*updates|join\s*(?:our\s*)?(?:club|list|family|community)|stay\s*in\s*touch|kmail|klaviyo|mailchimp)\b",
@@ -52,33 +61,82 @@ SMS_OPTIN_KEYWORDS = re.compile(
     re.I,
 )
 
+SMS_NEGATION_REGEX = re.compile(
+    r"\b(?:no|not|without|never|don't|do\s+not)\s+(?:support\w*\s+|offer\w*\s+|send\w*\s+|have\s+|provide\w*\s+)?(?:any\s+)?(?:sms|text\s*(?:messages?|alerts?|updates?))\b",
+    re.I,
+)
+
 # Regex patterns for promotional dialog / popup context
 PROMOTION_KEYWORDS = re.compile(
     r"\b(?:sale|discount|offer|deal|promo|newsletter|subscribe|save|coupon|special)\b|\boff\b",
     re.I,
 )
 
-# Regex patterns for extracting visible discount offer text
+# Regex patterns for extracting visible discount offer text (most specific first)
 DISCOUNT_OFFER_REGEX = re.compile(
     r"(?:"
-    r"\b\d{1,3}%\s*(?:off|discount)\b"
-    r"|\b(?:save|get)\s*(?:\$\s*\d+|\d+%\s*off|\d+\s*(?:dollars|inr|eur|gbp|usd))\b"
-    r"|\b\$\s*\d+\s*(?:off|discount)\b"
-    r"|\b(?:free\s+shipping(?:\s+on\s+orders\s+over\s+[\$₹€£]?\d+)?)\b"
-    r"|\b(?:\d{1,3}%\s+off\s+your\s+first\s+order)\b"
-    r"|\b(?:\$\s*\d+\s+off\s+your\s+first\s+order)\b"
-    r"|\b(?:buy\s+\d+\s+get\s+\d+\s+free)\b"
+    r"\b\d{1,3}%\s+off\s+your\s+first\s+order\b"
+    r"|(?:^|(?<!\w))[\$₹€£]\s*\d+(?:\.\d+)?\s+off\s+your\s+first\s+order\b"
+    r"|\b(?:save|get)\s+(?:\d{1,3}%\s*(?:off|discount)|(?:[\$₹€£]\s*)?\d+(?:\.\d+)?(?:\s*(?:off|dollars|inr|eur|gbp|usd))?)\s+(?:on\s+)?your\s+first\s+order\b"
+    r"|\bfree\s+shipping\s+on\s+orders\s+over\s+[\$₹€£]?\d+(?:\.\d+)?\b"
+    r"|\bbuy\s+\d+\s+get\s+\d+\s+free\b"
+    r"|\b\d{1,3}%\s*(?:off|discount)\b"
+    r"|(?:^|(?<!\w))[\$₹€£]\s*\d+(?:\.\d+)?\s*(?:off|discount)\b"
+    r"|\b(?:save|get)\s+(?:[\$₹€£]\s*\d+(?:\.\d+)?|\d{1,3}%\s*off|\d+(?:\.\d+)?\s*(?:dollars|inr|eur|gbp|usd))\b"
+    r"|\bfree\s+shipping\b"
     r")",
     re.I,
 )
 
-# Regex patterns for extracting visible discount codes
-DISCOUNT_CODE_REGEX = re.compile(
-    r"\b(?:use\s+code|coupon\s*code|promo\s*code|discount\s*code|code:?)\s*[:\-]?\s*['\"]?([A-Z0-9_-]{3,20})['\"]?\b",
+# Negation phrases that invalidate nearby discount / promo claims
+DISCOUNT_NEGATION_REGEX = re.compile(
+    r"\b(?:no|not|without|never|don't|do\s+not)\s+(?:offer\w*\s+|have\s+|run\s+|provide\s+)?(?:any\s+)?(?:discounts?(?!\s*codes?\b)|promo(?:tion)?s?(?!\s*codes?\b)|offers?)\b",
     re.I,
 )
 
-NON_CODE_WORDS = {"CODE", "NONE", "HERE", "TEXT", "THIS", "WITH", "FREE", "SAVE", "OFF", "YOUR"}
+# Negation phrases that invalidate nearby promo/coupon code claims
+CODE_NEGATION_REGEX = re.compile(
+    r"\b(?:no|not|without|never|don't|do\s+not)\s+(?:need\w*\s+|require\w*\s+|offer\w*\s+|have\s+|accept\w*\s+|provide\s+)?(?:any\s+)?(?:promo(?:tion)?\s*codes?|discount\s*codes?|coupon\s*codes?|coupons?)\b",
+    re.I,
+)
+
+# Cookie/consent-only text detector to prevent words like "save preferences" or "turn off"
+# inside a cookie dialog from being misclassified as promotional signup popups.
+COOKIE_CONTEXT_REGEX = re.compile(
+    r"\b(?:cookie|cookies|gdpr|ccpa|consent|privacy\s+(?:preferences|settings|choices))\b",
+    re.I,
+)
+SIGNUP_MODAL_PROMO_KEYWORDS = re.compile(
+    r"\b(?:sale|discount|offer|deal|promo(?:tion)?|coupon|newsletter|subscribe|subscription|sign\s*up)\b|\b\d{1,3}%\s*off\b|[\$₹€£]\s*\d+\s*off\b",
+    re.I,
+)
+
+# Regex patterns for extracting visible discount/coupon codes without false positives
+DISCOUNT_CODE_EXPLICIT_REGEX = re.compile(
+    r"\b(?:use|enter|apply|with)\s+(?:(?:promo|coupon|discount|voucher)\s+)?code\s*[:\-]?\s*['\"]?([A-Za-z0-9_-]{3,20})['\"]?\b"
+    r"|\b(?:coupon|promo(?:tional)?|discount|voucher)\s*code\s*[:\-]?\s*['\"]?([A-Za-z0-9_-]{3,20})['\"]?\b"
+    r"|\b(?<!zip\s)(?<!postal\s)(?<!area\s)(?<!country\s)(?<!status\s)(?<!error\s)(?<!http\s)(?<!qr\s)(?<!bar\s)(?<!source\s)(?<!hs\s)(?<!sku\s)(?<!product\s)(?<!item\s)(?<!dress\s)code\s*[:\-]\s*['\"]?([A-Za-z0-9_-]{3,20})['\"]?\b",
+    re.I,
+)
+
+NON_CODE_WORDS = {
+    "CODE", "NONE", "HERE", "TEXT", "THIS", "WITH", "FREE", "SAVE", "OFF", "YOUR",
+    "THE", "AND", "FOR", "NOW", "TODAY", "CART", "ORDER", "APPLY", "ENTER",
+}
+
+POPUP_BANNER_SELECTORS: tuple[str, ...] = (
+    "dialog",
+    "[role='dialog']",
+    "[role='alertdialog']",
+    "[aria-modal='true']",
+    ".popup",
+    "[class*='popup' i]",
+    "[class*='promo' i]",
+    "[class*='announcement' i]",
+    "[id*='popup' i]",
+    "[id*='promo' i]",
+    "[id*='announcement' i]",
+)
 
 
 def _parse_tristate(val: Any) -> str:
@@ -154,94 +212,83 @@ class ObservationExtractor:
         observation_metadata: Any,
         source_url: str = "",
         observed_at: datetime | None = None,
+        visible_page_evidence: Sequence[str] | None = None,
     ) -> ExtractedObservations:
         """Map a single observation_metadata container into ExtractedObservations."""
         if observed_at is None:
             observed_at = datetime.now(timezone.utc)
 
-        if observation_metadata is None:
+        visible_evidence = [v.strip() for v in (visible_page_evidence or ()) if isinstance(v, str) and v.strip()]
+
+        if observation_metadata is None and not visible_evidence:
             return self._build_status_result(
                 EvidenceStatus.NOT_OBSERVED, source_url, observed_at
             )
 
         # 1. Unpack metadata safely
         obs = observation_metadata
-        nl_state = _parse_tristate(
-            getattr(obs, "newsletter_form", None)
-            or (obs.get("newsletter_form") if isinstance(obs, dict) else None)
-        )
-        email_state = _parse_tristate(
-            getattr(obs, "email_input", None)
-            or (obs.get("email_input") if isinstance(obs, dict) else None)
-        )
-        phone_state = _parse_tristate(
-            getattr(obs, "phone_input", None)
-            or (obs.get("phone_input") if isinstance(obs, dict) else None)
-        )
-        popup_state = _parse_tristate(
-            getattr(obs, "promotional_popup", None)
-            or (obs.get("promotional_popup") if isinstance(obs, dict) else None)
-        )
-        modal_state = _parse_tristate(
-            getattr(obs, "dialog_modal", None)
-            or (obs.get("dialog_modal") if isinstance(obs, dict) else None)
-        )
-        cookie_state = _parse_tristate(
-            getattr(obs, "cookie_banner", None)
-            or (obs.get("cookie_banner") if isinstance(obs, dict) else None)
-        )
+        nl_state = self._get_tristate(obs, "newsletter_form")
+        email_state = self._get_tristate(obs, "email_input")
+        phone_state = self._get_tristate(obs, "phone_input")
+        popup_state = self._get_tristate(obs, "promotional_popup")
+        modal_state = self._get_tristate(obs, "dialog_modal")
+        cookie_state = self._get_tristate(obs, "cookie_banner")
 
-        actions: list[str] = list(
-            getattr(obs, "observed_form_actions", None)
-            or (obs.get("observed_form_actions") if isinstance(obs, dict) else None)
-            or []
-        )
-        labels: list[str] = list(
-            getattr(obs, "observed_input_labels", None)
-            or (obs.get("observed_input_labels") if isinstance(obs, dict) else None)
-            or []
-        )
-        extra: dict[str, Any] = dict(
-            getattr(obs, "extra_signals", None)
-            or (obs.get("extra_signals") if isinstance(obs, dict) else None)
-            or {}
-        )
+        actions: list[str] = self._get_str_list(obs, "observed_form_actions")
+        labels: list[str] = self._get_str_list(obs, "observed_input_labels")
+        extra: dict[str, Any] = self._get_extra_dict(obs)
+
+        # Propagate UNKNOWN from D2 scroll_observation signals if scroll window was incomplete
+        scroll_obs = extra.get("scroll_observation")
+        if isinstance(scroll_obs, dict):
+            scroll_signals = scroll_obs.get("signals")
+            if isinstance(scroll_signals, dict):
+                if nl_state == "not_observed" and str(scroll_signals.get("newsletter_form", "")).lower() == "unknown":
+                    nl_state = "unknown"
+                if email_state == "not_observed" and str(scroll_signals.get("email_input", "")).lower() == "unknown":
+                    email_state = "unknown"
+                if phone_state == "not_observed" and str(scroll_signals.get("phone_input", "")).lower() == "unknown":
+                    phone_state = "unknown"
+                if popup_state == "not_observed" and str(scroll_signals.get("promotional_popup", "")).lower() == "unknown":
+                    popup_state = "unknown"
+                if modal_state == "not_observed" and str(scroll_signals.get("dialog_modal", "")).lower() == "unknown":
+                    modal_state = "unknown"
 
         records_map: dict[str, EvidenceRecord] = {}
 
         # ---------------------------------------------------------------------
-        # 1. Map signup.email
+        # 1. Map signup.email (uses newsletter_form, email_input, actions, labels)
         # ---------------------------------------------------------------------
         records_map["signup.email"] = self._map_email_signup(
-            nl_state, email_state, actions, labels, extra, source_url, observed_at
+            nl_state, email_state, actions, labels, source_url, observed_at
         )
 
         # ---------------------------------------------------------------------
-        # 2. Map signup.sms
+        # 2. Map signup.sms (uses phone_input, actions, labels)
         # ---------------------------------------------------------------------
         records_map["signup.sms"] = self._map_sms_signup(
-            phone_state, actions, labels, extra, source_url, observed_at
+            phone_state, actions, labels, source_url, observed_at
         )
 
         # ---------------------------------------------------------------------
-        # 3. Map signup.popup
+        # 3. Map signup.popup (uses promotional_popup, dialog_modal, relevant extra_signals)
         # ---------------------------------------------------------------------
         records_map["signup.popup"] = self._map_signup_popup(
             popup_state, modal_state, cookie_state, actions, labels, extra, source_url, observed_at
         )
 
         # ---------------------------------------------------------------------
-        # 4. Map promotion.discount_offer
+        # 4. Map promotion.discount_offer (popup + relevant extra_signals + visible evidence)
         # ---------------------------------------------------------------------
         records_map["promotion.discount_offer"] = self._map_discount_offer(
-            popup_state, labels, extra, source_url, observed_at
+            popup_state, modal_state, labels, extra, visible_evidence, source_url, observed_at
         )
 
         # ---------------------------------------------------------------------
         # 5. Map promotion.discount_code
         # ---------------------------------------------------------------------
         records_map["promotion.discount_code"] = self._map_discount_code(
-            labels, extra, source_url, observed_at
+            popup_state, labels, extra, visible_evidence, source_url, observed_at
         )
 
         return ExtractedObservations(records=records_map)
@@ -277,10 +324,14 @@ class ObservationExtractor:
         if obs_meta is None and isinstance(record, dict):
             obs_meta = record.get("observation_metadata")
 
+        # Available visible page evidence where appropriate
+        visible_evidence = self._extract_visible_page_evidence(record, obs_meta)
+
         return self.extract_from_observation_metadata(
             observation_metadata=obs_meta,
             source_url=source_url,
             observed_at=observed_at,
+            visible_page_evidence=visible_evidence,
         )
 
     def extract_from_crawl_records(self, records: Iterable[Any]) -> ExtractedObservations:
@@ -291,6 +342,10 @@ class ObservationExtractor:
             return self._build_status_result(EvidenceStatus.NOT_OBSERVED, "", now)
 
         best_source_url = ""
+        first_source_url = ""
+        blocked_source_url = ""
+        unavailable_source_url = ""
+        error_source_url = ""
         earliest_time: datetime | None = None
         has_accessible = False
         has_blocked = False
@@ -300,6 +355,12 @@ class ObservationExtractor:
         accessible_results: list[ExtractedObservations] = []
 
         for rec in record_list:
+            rec_url = getattr(rec, "canonical_url", "") or getattr(rec, "source_url", "")
+            if not rec_url and isinstance(rec, dict):
+                rec_url = rec.get("canonical_url") or rec.get("source_url", "")
+            if not first_source_url and rec_url:
+                first_source_url = rec_url
+
             # Check access state
             access_state = getattr(rec, "access_state", None) or (
                 rec.get("access_state") if isinstance(rec, dict) else None
@@ -323,24 +384,33 @@ class ObservationExtractor:
                     best_source_url = first_rec.source_url
             elif inaccessible_status == EvidenceStatus.BLOCKED:
                 has_blocked = True
+                if not blocked_source_url and rec_url:
+                    blocked_source_url = rec_url
             elif inaccessible_status == EvidenceStatus.UNAVAILABLE:
                 has_unavailable = True
+                if not unavailable_source_url and rec_url:
+                    unavailable_source_url = rec_url
             elif inaccessible_status == EvidenceStatus.ERROR:
                 has_error = True
+                if not error_source_url and rec_url:
+                    error_source_url = rec_url
 
         effective_time = earliest_time if earliest_time is not None else now
 
         # If no records were accessible: Blocked > Unavailable > Error
         if not has_accessible:
-            aggregate_status = (
-                EvidenceStatus.BLOCKED
-                if has_blocked
-                else EvidenceStatus.UNAVAILABLE
-                if has_unavailable
-                else EvidenceStatus.ERROR
-            )
+            if has_blocked:
+                aggregate_status = EvidenceStatus.BLOCKED
+                inaccessible_url = blocked_source_url or first_source_url
+            elif has_unavailable:
+                aggregate_status = EvidenceStatus.UNAVAILABLE
+                inaccessible_url = unavailable_source_url or first_source_url
+            else:
+                aggregate_status = EvidenceStatus.ERROR
+                inaccessible_url = error_source_url or first_source_url
+
             return self._build_status_result(
-                aggregate_status, best_source_url, effective_time
+                aggregate_status, inaccessible_url, effective_time
             )
 
         # Aggregate across accessible results without losing positive evidence
@@ -366,20 +436,15 @@ class ObservationExtractor:
                 continue
 
             # Prioritization for merging:
-            # 1. FOUND candidate (prefer highest confidence / most specific value / earliest observation)
+            # 1. FOUND candidate (prefer highest confidence / earliest observation)
             found_candidates = [c for c in candidates if c.status == EvidenceStatus.FOUND]
             if found_candidates:
-                # Prefer one with a specific non-generic value if available, then highest confidence, then earlier timestamp
                 best = found_candidates[0]
                 for c in found_candidates[1:]:
                     if c.confidence > best.confidence:
                         best = c
-                    elif c.confidence == best.confidence:
-                        # If one has specific discount value over generic placeholder
-                        if c.value and "not parsed" in str(best.value or ""):
-                            best = c
-                        elif c.observed_at < best.observed_at:
-                            best = c
+                    elif c.confidence == best.confidence and c.observed_at < best.observed_at:
+                        best = c
                 combined_records[field_name] = EvidenceRecord(
                     field=field_name,
                     value=best.value,
@@ -391,12 +456,15 @@ class ObservationExtractor:
                 )
                 continue
 
-            # 2. UNVERIFIED candidate (takes precedence over NOT_OBSERVED when signals were ambiguous)
+            # 2. UNVERIFIED candidate (takes precedence over NOT_OBSERVED when signals were ambiguous/unknown)
             unverified_candidates = [
                 c for c in candidates if c.status == EvidenceStatus.UNVERIFIED
             ]
             if unverified_candidates:
                 best = unverified_candidates[0]
+                for c in unverified_candidates[1:]:
+                    if c.value is not None and best.value is None:
+                        best = c
                 combined_records[field_name] = EvidenceRecord(
                     field=field_name,
                     value=best.value,
@@ -432,6 +500,106 @@ class ObservationExtractor:
         return self.extract_from_crawl_records(records or [])
 
     # -------------------------------------------------------------------------
+    # Helpers for Unpacking & Visible Page Evidence
+    # -------------------------------------------------------------------------
+
+    def _get_tristate(self, obs: Any, field_name: str) -> str:
+        if obs is None:
+            return "not_observed"
+        if isinstance(obs, dict):
+            return _parse_tristate(obs.get(field_name))
+        return _parse_tristate(getattr(obs, field_name, None))
+
+    def _get_str_list(self, obs: Any, field_name: str) -> list[str]:
+        if obs is None:
+            return []
+        raw = obs.get(field_name) if isinstance(obs, dict) else getattr(obs, field_name, None)
+        if not raw:
+            return []
+        return [str(x) for x in raw if x is not None and str(x).strip()]
+
+    def _get_extra_dict(self, obs: Any) -> dict[str, Any]:
+        if obs is None:
+            return {}
+        raw = obs.get("extra_signals") if isinstance(obs, dict) else getattr(obs, "extra_signals", None)
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _relevant_extra_texts(
+        self,
+        extra: dict[str, Any],
+        allowed_keys: tuple[str, ...] | None = None,
+    ) -> list[str]:
+        """Extract text values from relevant extra_signals entries, ignoring diagnostic keys."""
+        texts: list[str] = []
+        if allowed_keys is not None:
+            for k in allowed_keys:
+                val = extra.get(k)
+                if isinstance(val, str) and val.strip():
+                    texts.append(val.strip())
+                elif isinstance(val, (list, tuple)):
+                    texts.extend(str(item).strip() for item in val if str(item).strip())
+            return texts
+
+        for k, val in extra.items():
+            if k in DIAGNOSTIC_EXTRA_KEYS:
+                continue
+            if isinstance(val, str) and val.strip():
+                texts.append(val.strip())
+            elif isinstance(val, (list, tuple)):
+                texts.extend(str(item).strip() for item in val if str(item).strip())
+        return texts
+
+    def _extract_visible_page_evidence(self, record: Any, obs_meta: Any) -> list[str]:
+        """Extract visible promotional/discount evidence from CrawlRecord when appropriate."""
+        snippets: list[str] = []
+
+        rendered_html = getattr(record, "rendered_html", "") or (
+            record.get("rendered_html", "") if isinstance(record, dict) else ""
+        )
+        visible_text = getattr(record, "visible_text", "") or (
+            record.get("visible_text", "") if isinstance(record, dict) else ""
+        )
+
+        page_type = getattr(record, "page_type", None) or (
+            record.get("page_type") if isinstance(record, dict) else None
+        )
+        page_type_str = (
+            page_type.value if isinstance(page_type, Enum) else str(page_type or "")
+        ).strip().lower()
+
+        popup_state = self._get_tristate(obs_meta, "promotional_popup")
+        modal_state = self._get_tristate(obs_meta, "dialog_modal")
+
+        # 1. Inspect explicit popup / modal / announcement-banner elements in rendered_html
+        if isinstance(rendered_html, str) and rendered_html.strip():
+            try:
+                soup = BeautifulSoup(rendered_html, "html.parser")
+                for sel in POPUP_BANNER_SELECTORS:
+                    for el in soup.select(sel):
+                        attrs_text = " ".join([
+                            str(el.get("id") or ""),
+                            " ".join(el.get("class") or []) if isinstance(el.get("class"), list) else str(el.get("class") or ""),
+                            str(el.get("aria-label") or ""),
+                        ]).lower()
+                        if any(ck in attrs_text for ck in ("cookie", "consent", "gdpr")):
+                            continue
+                        txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+                        if txt and txt not in snippets:
+                            snippets.append(txt)
+            except Exception:
+                pass
+
+        # 2. Include visible_text when popup/modal observed or on non-catalog pages
+        if isinstance(visible_text, str) and visible_text.strip():
+            if popup_state == "observed" or modal_state == "observed" or page_type_str not in ("product", "collection"):
+                for line in re.split(r"[\r\n]+", visible_text):
+                    cleaned = re.sub(r"\s+", " ", line).strip()
+                    if cleaned and cleaned not in snippets:
+                        snippets.append(cleaned)
+
+        return snippets
+
+    # -------------------------------------------------------------------------
     # Internal Field Mappers
     # -------------------------------------------------------------------------
 
@@ -441,13 +609,11 @@ class ObservationExtractor:
         email_state: str,
         actions: list[str],
         labels: list[str],
-        extra: dict[str, Any],
         source_url: str,
         observed_at: datetime,
     ) -> EvidenceRecord:
         """Map newsletter_form, email_input, and action/label context to signup.email."""
-        # Check action and label context
-        combined_text = " ".join(actions + labels + [str(v) for v in extra.values()])
+        combined_text = " ".join(actions + labels)
         has_newsletter_context = bool(NEWSLETTER_KEYWORDS.search(combined_text))
 
         if nl_state == "observed":
@@ -472,17 +638,16 @@ class ObservationExtractor:
                     method=EvidenceMethod.DOM,
                     confidence=0.80,
                 )
-            else:
-                # Generic email input without newsletter / subscription context
-                return EvidenceRecord(
-                    field="signup.email",
-                    value="Email input observed (newsletter subscription unverified)",
-                    status=EvidenceStatus.UNVERIFIED,
-                    source_url=source_url,
-                    observed_at=observed_at,
-                    method=EvidenceMethod.DOM,
-                    confidence=0.50,
-                )
+            # Generic email input without newsletter / subscription context
+            return EvidenceRecord(
+                field="signup.email",
+                value="Email input observed (newsletter subscription unverified)",
+                status=EvidenceStatus.UNVERIFIED,
+                source_url=source_url,
+                observed_at=observed_at,
+                method=EvidenceMethod.DOM,
+                confidence=0.50,
+            )
 
         if nl_state == "unknown" or email_state == "unknown":
             return EvidenceRecord(
@@ -510,13 +675,18 @@ class ObservationExtractor:
         phone_state: str,
         actions: list[str],
         labels: list[str],
-        extra: dict[str, Any],
         source_url: str,
         observed_at: datetime,
     ) -> EvidenceRecord:
         """Map phone_input and explicit SMS opt-in/consent signals to signup.sms."""
-        combined_text = " ".join(actions + labels + [str(v) for v in extra.values()])
-        sms_match = SMS_OPTIN_KEYWORDS.search(combined_text)
+        sms_match = None
+        for item in actions + labels:
+            if SMS_NEGATION_REGEX.search(item):
+                continue
+            m = SMS_OPTIN_KEYWORDS.search(item)
+            if m:
+                sms_match = m
+                break
 
         if sms_match:
             matched_phrase = sms_match.group(0).strip()
@@ -574,8 +744,7 @@ class ObservationExtractor:
         source_url: str,
         observed_at: datetime,
     ) -> EvidenceRecord:
-        """Map promotional_popup and dialog_modal to signup.popup."""
-        # If promotional popup was observed by D2 inspector (has promo/signup context)
+        """Map promotional_popup, dialog_modal, and relevant extra_signals to signup.popup."""
         if popup_state == "observed":
             return EvidenceRecord(
                 field="signup.popup",
@@ -587,10 +756,14 @@ class ObservationExtractor:
                 confidence=0.85,
             )
 
-        combined_text = " ".join(actions + labels + [str(v) for v in extra.values()])
-        has_signup_context = bool(
-            NEWSLETTER_KEYWORDS.search(combined_text) or PROMOTION_KEYWORDS.search(combined_text)
-        )
+        relevant_extra = self._relevant_extra_texts(extra)
+        has_signup_context = False
+        for item in actions + labels + relevant_extra:
+            if COOKIE_CONTEXT_REGEX.search(item) and not NEWSLETTER_KEYWORDS.search(item):
+                continue
+            if NEWSLETTER_KEYWORDS.search(item) or SIGNUP_MODAL_PROMO_KEYWORDS.search(item):
+                has_signup_context = True
+                break
 
         # Dialog modal observed: only signup.popup if relevant signup/promo context is present
         if modal_state == "observed":
@@ -603,6 +776,16 @@ class ObservationExtractor:
                     observed_at=observed_at,
                     method=EvidenceMethod.DOM,
                     confidence=0.80,
+                )
+            if popup_state == "unknown":
+                return EvidenceRecord(
+                    field="signup.popup",
+                    value=None,
+                    status=EvidenceStatus.UNVERIFIED,
+                    source_url=source_url,
+                    observed_at=observed_at,
+                    method=EvidenceMethod.DOM,
+                    confidence=0.50,
                 )
             # Cookie banner alone or unrelated dialog without signup context is NOT a signup popup
             return EvidenceRecord(
@@ -639,25 +822,28 @@ class ObservationExtractor:
     def _map_discount_offer(
         self,
         popup_state: str,
+        modal_state: str,
         labels: list[str],
         extra: dict[str, Any],
+        visible_evidence: list[str],
         source_url: str,
         observed_at: datetime,
     ) -> EvidenceRecord:
-        """Map visible discount and promotional offer expressions to promotion.discount_offer."""
-        # 1. Search labels and extra signals for explicit offer terms (e.g. "10% off", "Get $10 off")
-        candidates = list(labels)
-        for k in ("discount_offer", "offer", "discount_text", "promo_text"):
-            if k in extra and extra[k]:
-                candidates.append(str(extra[k]))
+        """Map visible discount/offer evidence to promotion.discount_offer.
 
-        for text in candidates:
-            m = DISCOUNT_OFFER_REGEX.search(text)
-            if m:
-                # Clean up offer snippet
-                matched_offer = m.group(0).strip()
-                # If full label is concise and descriptive, use full label; otherwise use match
-                offer_val = text.strip() if len(text.strip()) <= 45 else matched_offer
+        A promotional popup alone does NOT prove a specific discount amount, offer
+        validity, or eligibility. Only emit FOUND when actual observable discount/offer
+        text supports it.
+        """
+        extra_candidates = self._relevant_extra_texts(
+            extra,
+            allowed_keys=("discount_offer", "offer", "discount_text", "promo_text", "promotion_text"),
+        )
+        dom_candidates = extra_candidates + list(labels)
+
+        for text in dom_candidates:
+            offer_val = self._extract_offer_snippet(text)
+            if offer_val:
                 return EvidenceRecord(
                     field="promotion.discount_offer",
                     value=offer_val,
@@ -668,19 +854,21 @@ class ObservationExtractor:
                     confidence=0.85,
                 )
 
-        # 2. Promotional popup observed, but no specific discount percentage/amount parsed
-        if popup_state == "observed":
-            return EvidenceRecord(
-                field="promotion.discount_offer",
-                value="Promotional offer observed (specific terms not parsed)",
-                status=EvidenceStatus.FOUND,
-                source_url=source_url,
-                observed_at=observed_at,
-                method=EvidenceMethod.DOM,
-                confidence=0.70,
-            )
+        for text in visible_evidence:
+            offer_val = self._extract_offer_snippet(text)
+            if offer_val:
+                return EvidenceRecord(
+                    field="promotion.discount_offer",
+                    value=offer_val,
+                    status=EvidenceStatus.FOUND,
+                    source_url=source_url,
+                    observed_at=observed_at,
+                    method=EvidenceMethod.REGEX,
+                    confidence=0.80,
+                )
 
-        if popup_state == "unknown":
+        # Promotional popup observed or UNKNOWN without readable discount terms -> UNVERIFIED (value=None)
+        if popup_state in ("observed", "unknown") or modal_state == "unknown":
             return EvidenceRecord(
                 field="promotion.discount_offer",
                 value=None,
@@ -703,20 +891,22 @@ class ObservationExtractor:
 
     def _map_discount_code(
         self,
+        popup_state: str,
         labels: list[str],
         extra: dict[str, Any],
+        visible_evidence: list[str],
         source_url: str,
         observed_at: datetime,
     ) -> EvidenceRecord:
         """Map visible discount/promo codes to promotion.discount_code."""
-        # Check explicit extra_signals first
+        # 1. Explicit extra_signals keys
         for k in ("discount_code", "coupon_code", "promo_code", "code"):
             if k in extra and extra[k]:
-                val = str(extra[k]).strip().upper()
-                if val not in NON_CODE_WORDS and len(val) >= 3:
+                raw_val = str(extra[k]).strip()
+                if self._is_valid_promo_code(raw_val, explicit_promo_key=(k != "code")):
                     return EvidenceRecord(
                         field="promotion.discount_code",
-                        value=val,
+                        value=raw_val.upper(),
                         status=EvidenceStatus.FOUND,
                         source_url=source_url,
                         observed_at=observed_at,
@@ -724,21 +914,44 @@ class ObservationExtractor:
                         confidence=0.85,
                     )
 
-        # Search labels for "use code CODE", "coupon code: CODE", etc.
+        # 2. Labels
         for text in labels:
-            m = DISCOUNT_CODE_REGEX.search(text)
-            if m:
-                code_cand = m.group(1).strip().upper()
-                if code_cand not in NON_CODE_WORDS and len(code_cand) >= 3:
-                    return EvidenceRecord(
-                        field="promotion.discount_code",
-                        value=code_cand,
-                        status=EvidenceStatus.FOUND,
-                        source_url=source_url,
-                        observed_at=observed_at,
-                        method=EvidenceMethod.DOM,
-                        confidence=0.85,
-                    )
+            code_cand = self._extract_code_from_text(text)
+            if code_cand:
+                return EvidenceRecord(
+                    field="promotion.discount_code",
+                    value=code_cand,
+                    status=EvidenceStatus.FOUND,
+                    source_url=source_url,
+                    observed_at=observed_at,
+                    method=EvidenceMethod.DOM,
+                    confidence=0.85,
+                )
+
+        # 3. Appropriate visible page evidence
+        for text in visible_evidence:
+            code_cand = self._extract_code_from_text(text)
+            if code_cand:
+                return EvidenceRecord(
+                    field="promotion.discount_code",
+                    value=code_cand,
+                    status=EvidenceStatus.FOUND,
+                    source_url=source_url,
+                    observed_at=observed_at,
+                    method=EvidenceMethod.REGEX,
+                    confidence=0.80,
+                )
+
+        if popup_state == "unknown" and not visible_evidence:
+            return EvidenceRecord(
+                field="promotion.discount_code",
+                value=None,
+                status=EvidenceStatus.UNVERIFIED,
+                source_url=source_url,
+                observed_at=observed_at,
+                method=EvidenceMethod.DOM,
+                confidence=0.50,
+            )
 
         # Never invent a discount code
         return EvidenceRecord(
@@ -750,6 +963,48 @@ class ObservationExtractor:
             method=EvidenceMethod.DOM,
             confidence=1.0,
         )
+
+    def _extract_offer_snippet(self, text: str) -> str | None:
+        if not text or DISCOUNT_NEGATION_REGEX.search(text):
+            return None
+        m = DISCOUNT_OFFER_REGEX.search(text)
+        if not m:
+            return None
+        matched_offer = m.group(0).strip()
+        cleaned_full = text.strip()
+        if len(cleaned_full) <= 45 and not re.search(r"\b(?:use|enter|apply)\s+code\b", cleaned_full, re.I):
+            return cleaned_full
+        return matched_offer
+
+    def _extract_code_from_text(self, text: str) -> str | None:
+        if not text or DISCOUNT_NEGATION_REGEX.search(text) or CODE_NEGATION_REGEX.search(text):
+            return None
+        for m in DISCOUNT_CODE_EXPLICIT_REGEX.finditer(text):
+            raw_cand = next((g for g in m.groups() if g is not None), None)
+            if not raw_cand:
+                continue
+            explicit_promo_prefix = bool(
+                re.search(r"(?:use|enter|apply|with|coupon|promo|discount|voucher)", m.group(0), re.I)
+            )
+            if self._is_valid_promo_code(raw_cand, explicit_promo_key=explicit_promo_prefix):
+                return raw_cand.strip().upper()
+        return None
+
+    def _is_valid_promo_code(self, raw_cand: str, explicit_promo_key: bool = True) -> bool:
+        cleaned = raw_cand.strip()
+        upper = cleaned.upper()
+        if len(upper) < 3 or upper in NON_CODE_WORDS:
+            return False
+        # Require uppercase letter or digit in raw token unless explicit promo key
+        if not explicit_promo_key and not re.search(r"[A-Z0-9]", cleaned):
+            return False
+        # Avoid plain lowercase prose words like "available" or "scanner"
+        if cleaned.islower() and not re.search(r"\d", cleaned):
+            return False
+        # Avoid pure numeric tokens (e.g. postal/HTTP status codes) unless explicit promo prefix
+        if cleaned.isdigit() and not explicit_promo_key:
+            return False
+        return True
 
     def _build_status_result(
         self,
