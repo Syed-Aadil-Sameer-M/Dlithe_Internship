@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Iterable, Sequence
+from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup, Tag
 
@@ -27,6 +28,8 @@ from scraper_detection.schemas.evidence import (
 SUPPORTED_STORE_FIELDS: tuple[str, ...] = (
     "store.name",
     "store.about_text",
+    "store.country",
+    "store.category",
 )
 
 # Common generic title suffixes or prefixes to strip when extracting clean store name
@@ -42,6 +45,192 @@ GENERIC_TITLE_NOISE: tuple[str, ...] = (
     "buy online",
     "shop online",
 )
+
+# Canonical ISO 3166-1 alpha-2 country names and aliases (explicit/unambiguous only)
+COUNTRY_NAME_TO_ISO2: dict[str, str] = {
+    "UNITED STATES": "US",
+    "UNITED STATES OF AMERICA": "US",
+    "USA": "US",
+    "U.S.A.": "US",
+    "U.S.": "US",
+    "UNITED KINGDOM": "GB",
+    "GREAT BRITAIN": "GB",
+    "ENGLAND": "GB",
+    "SCOTLAND": "GB",
+    "WALES": "GB",
+    "UK": "GB",
+    "U.K.": "GB",
+    "INDIA": "IN",
+    "CANADA": "CA",
+    "AUSTRALIA": "AU",
+    "GERMANY": "DE",
+    "DEUTSCHLAND": "DE",
+    "FRANCE": "FR",
+    "JAPAN": "JP",
+    "NEW ZEALAND": "NZ",
+    "SINGAPORE": "SG",
+    "IRELAND": "IE",
+    "NETHERLANDS": "NL",
+    "THE NETHERLANDS": "NL",
+    "SPAIN": "ES",
+    "ITALY": "IT",
+    "SWEDEN": "SE",
+    "NORWAY": "NO",
+    "DENMARK": "DK",
+    "SWITZERLAND": "CH",
+    "AUSTRIA": "AT",
+    "BELGIUM": "BE",
+    "POLAND": "PL",
+    "BRAZIL": "BR",
+    "MEXICO": "MX",
+    "SOUTH KOREA": "KR",
+    "SOUTH AFRICA": "ZA",
+    "UNITED ARAB EMIRATES": "AE",
+    "UAE": "AE",
+    "PORTUGAL": "PT",
+    "FINLAND": "FI",
+    "HONG KONG": "HK",
+    "CHINA": "CN",
+    "TAIWAN": "TW",
+    "THAILAND": "TH",
+    "VIETNAM": "VN",
+    "INDONESIA": "ID",
+    "MALAYSIA": "MY",
+    "PHILIPPINES": "PH",
+    "SOUTH KOREA": "KR",
+    "TURKEY": "TR",
+    "GREECE": "GR",
+    "CZECHIA": "CZ",
+    "CZECH REPUBLIC": "CZ",
+    "ROMANIA": "RO",
+    "HUNGARY": "HU",
+    "ISRAEL": "IL",
+    "SAUDI ARABIA": "SA",
+    "ARGENTINA": "AR",
+    "CHILE": "CL",
+    "COLOMBIA": "CO",
+    "PERU": "PE",
+}
+
+# Full ISO 3166-1 alpha-2 country code set (249 standard codes)
+VALID_ISO2_CODES: frozenset[str] = frozenset({
+    "AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS", "AT", "AU",
+    "AW", "AX", "AZ", "BA", "BB", "BD", "BE", "BF", "BG", "BH", "BI", "BJ", "BL",
+    "BM", "BN", "BO", "BQ", "BR", "BS", "BT", "BV", "BW", "BY", "BZ", "CA", "CC",
+    "CD", "CF", "CG", "CH", "CI", "CK", "CL", "CM", "CN", "CO", "CR", "CU", "CV",
+    "CW", "CX", "CY", "CZ", "DE", "DJ", "DK", "DM", "DO", "DZ", "EC", "EE", "EG",
+    "EH", "ER", "ES", "ET", "FI", "FJ", "FK", "FM", "FO", "FR", "GA", "GB", "GD",
+    "GE", "GF", "GG", "GH", "GI", "GL", "GM", "GN", "GP", "GQ", "GR", "GS", "GT",
+    "GU", "GW", "GY", "HK", "HM", "HN", "HR", "HT", "HU", "ID", "IE", "IL", "IM",
+    "IN", "IO", "IQ", "IR", "IS", "IT", "JE", "JM", "JO", "JP", "KE", "KG", "KH",
+    "KI", "KM", "KN", "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC", "LI", "LK",
+    "LR", "LS", "LT", "LU", "LV", "LY", "MA", "MC", "MD", "ME", "MF", "MG", "MH",
+    "MK", "ML", "MM", "MN", "MO", "MP", "MQ", "MR", "MS", "MT", "MU", "MV", "MW",
+    "MX", "MY", "MZ", "NA", "NC", "NE", "NF", "NG", "NI", "NL", "NO", "NP", "NR",
+    "NU", "NZ", "OM", "PA", "PE", "PF", "PG", "PH", "PK", "PL", "PM", "PN", "PR",
+    "PS", "PT", "PW", "PY", "QA", "RE", "RO", "RS", "RU", "RW", "SA", "SB", "SC",
+    "SD", "SE", "SG", "SH", "SI", "SJ", "SK", "SL", "SM", "SN", "SO", "SR", "SS",
+    "ST", "SV", "SX", "SY", "SZ", "TC", "TD", "TF", "TG", "TH", "TJ", "TK", "TL",
+    "TM", "TN", "TO", "TR", "TT", "TV", "TW", "TZ", "UA", "UG", "UM", "US", "UY",
+    "UZ", "VA", "VC", "VE", "VG", "VI", "VN", "VU", "WF", "WS", "YE", "YT", "ZA",
+    "ZM", "ZW",
+})
+
+# High-signal ccTLD suffixes (weaker than explicit physical address evidence).
+# Excludes generic/vanity TLDs (.com, .org, .net, .co, .io, .ai, .me, .tv).
+CCTLD_TO_ISO2: tuple[tuple[str, str], ...] = (
+    (".co.uk", "GB"),
+    (".org.uk", "GB"),
+    (".com.au", "AU"),
+    (".co.nz", "NZ"),
+    (".co.jp", "JP"),
+    (".com.br", "BR"),
+    (".com.mx", "MX"),
+    (".co.za", "ZA"),
+    (".uk", "GB"),
+    (".in", "IN"),
+    (".ca", "CA"),
+    (".au", "AU"),
+    (".de", "DE"),
+    (".fr", "FR"),
+    (".jp", "JP"),
+    (".nz", "NZ"),
+    (".sg", "SG"),
+    (".ie", "IE"),
+    (".nl", "NL"),
+    (".dk", "DK"),
+    (".ch", "CH"),
+    (".pl", "PL"),
+    (".pt", "PT"),
+    (".fi", "FI"),
+    (".hk", "HK"),
+    (".cn", "CN"),
+    (".tw", "TW"),
+    (".br", "BR"),
+    (".mx", "MX"),
+    (".kr", "KR"),
+    (".za", "ZA"),
+    (".ae", "AE"),
+)
+
+# Domain-hack / ambiguous ccTLDs that frequently serve global or English-word brands
+# and must NOT be treated as high-confidence operating-country proof without corroboration.
+AMBIGUOUS_CCTLD_TO_ISO2: dict[str, str] = {
+    ".it": "IT",
+    ".be": "BE",
+    ".at": "AT",
+    ".es": "ES",
+    ".no": "NO",
+    ".se": "SE",
+}
+
+# Schema.org specialized Store / Business @type subtypes -> normalized category
+SCHEMA_TYPE_TO_CATEGORY: dict[str, str] = {
+    "clothingstore": "fashion",
+    "mensclothingstore": "fashion",
+    "shoestore": "footwear",
+    "jewelrystore": "jewelry",
+    "electronicsstore": "electronics",
+    "computerstore": "electronics",
+    "mobilephonestore": "electronics",
+    "furniturestore": "home & furniture",
+    "homegoodsstore": "home & furniture",
+    "gardenstore": "home & garden",
+    "florist": "home & garden",
+    "bookstore": "books",
+    "sportinggoodsstore": "sports & outdoors",
+    "bikestore": "sports & outdoors",
+    "toystore": "toys & games",
+    "hobbyshop": "toys & games",
+    "petstore": "pet supplies",
+    "hardwarestore": "hardware",
+    "grocerystore": "food & beverage",
+    "bakery": "food & beverage",
+    "liquorstore": "food & beverage",
+    "healthandbeautybusiness": "beauty",
+    "autopartsstore": "automotive",
+    "tireshop": "automotive",
+    "musicstore": "music",
+    "officeequipmentstore": "office supplies",
+}
+
+GENERIC_CATEGORY_NOISE: frozenset[str] = frozenset({
+    "store",
+    "online store",
+    "ecommerce",
+    "e-commerce",
+    "shop",
+    "general",
+    "all",
+    "home",
+    "homepage",
+    "website",
+    "products",
+    "catalog",
+    "uncategorized",
+    "other",
+    "unknown",
+})
 
 
 @dataclass
@@ -101,6 +290,14 @@ class StoreExtractor:
         # 2. Extract Public About / Contact Text
         about_text, about_method, about_conf = self._extract_about_text(soup, page_type=page_type)
 
+        # 3. Extract Store Country (ISO 3166-1 alpha-2 when unambiguous)
+        country_val, country_status, country_method, country_conf = self._extract_country(
+            soup, source_url=source_url
+        )
+
+        # 4. Extract Store Category (from structured metadata / reliable category evidence only)
+        cat_val, cat_status, cat_method, cat_conf = self._extract_category(soup)
+
         records: dict[str, EvidenceRecord] = {}
 
         # store.name
@@ -146,6 +343,28 @@ class StoreExtractor:
                 method=EvidenceMethod.DOM,
                 confidence=self.confidence,
             )
+
+        # store.country
+        records["store.country"] = EvidenceRecord(
+            field="store.country",
+            value=country_val if country_status == EvidenceStatus.FOUND else None,
+            status=country_status,
+            source_url=source_url,
+            observed_at=observed_at,
+            method=country_method,
+            confidence=country_conf,
+        )
+
+        # store.category
+        records["store.category"] = EvidenceRecord(
+            field="store.category",
+            value=cat_val if cat_status == EvidenceStatus.FOUND else None,
+            status=cat_status,
+            source_url=source_url,
+            observed_at=observed_at,
+            method=cat_method,
+            confidence=cat_conf,
+        )
 
         return ExtractedStoreDetails(records=records)
 
@@ -240,6 +459,9 @@ class StoreExtractor:
                 confidence=self.confidence,
             )
 
+        country_candidates: list[EvidenceRecord] = []
+        category_candidates: list[EvidenceRecord] = []
+
         for rec in records:
             record_count += 1
             access_state = getattr(rec, "access_state", None)
@@ -281,6 +503,26 @@ class StoreExtractor:
             if extracted.is_found("store.about_text"):
                 if combined_records["store.about_text"].value is None or extracted["store.about_text"].confidence > combined_records["store.about_text"].confidence:
                     combined_records["store.about_text"] = extracted["store.about_text"]
+
+            if inaccessible_status is None:
+                if "store.country" in extracted:
+                    country_candidates.append(extracted["store.country"])
+                if "store.category" in extracted:
+                    category_candidates.append(extracted["store.category"])
+
+        if has_accessible:
+            combined_records["store.country"] = self._aggregate_store_field(
+                field_name="store.country",
+                candidates=country_candidates,
+                fallback_url=first_source_url,
+                effective_time=earliest_time if earliest_time is not None else now,
+            )
+            combined_records["store.category"] = self._aggregate_store_field(
+                field_name="store.category",
+                candidates=category_candidates,
+                fallback_url=first_source_url,
+                effective_time=earliest_time if earliest_time is not None else now,
+            )
 
         effective_time = earliest_time if earliest_time is not None else now
 
@@ -375,7 +617,15 @@ class StoreExtractor:
             type_list = raw_type if isinstance(raw_type, list) else [raw_type]
             norm_types = {str(t).lower().replace("https://schema.org/", "").replace("http://schema.org/", "") for t in type_list}
 
-            target_types = {"organization", "store", "onlinestore", "localbusiness", "website", "brand"}
+            target_types = {
+                "organization",
+                "store",
+                "onlinestore",
+                "localbusiness",
+                "website",
+                "brand",
+                *SCHEMA_TYPE_TO_CATEGORY.keys(),
+            }
             if norm_types.intersection(target_types):
                 name_val = data.get("name") or data.get("legalName")
                 if isinstance(name_val, str) and name_val.strip():
@@ -538,6 +788,420 @@ class StoreExtractor:
         # Cap text length to prevent excessively large blobs
         if len(cleaned) > 1000:
             cleaned = cleaned[:997].rsplit(" ", 1)[0] + "..."
+        return cleaned
+
+    def _aggregate_store_field(
+        self,
+        field_name: str,
+        candidates: Sequence[EvidenceRecord],
+        fallback_url: str,
+        effective_time: datetime,
+    ) -> EvidenceRecord:
+        """Aggregate store.country or store.category conservatively across accessible pages."""
+        found = [c for c in candidates if c.status == EvidenceStatus.FOUND and c.value]
+        unverified = [c for c in candidates if c.status == EvidenceStatus.UNVERIFIED]
+
+        if found:
+            distinct_values = {str(c.value).strip() for c in found}
+            if len(distinct_values) > 1:
+                if field_name == "store.country":
+                    # Never silently resolve conflicting operating-country claims across pages
+                    return EvidenceRecord(
+                        field=field_name,
+                        value=None,
+                        status=EvidenceStatus.UNVERIFIED,
+                        source_url=found[0].source_url or fallback_url,
+                        observed_at=effective_time,
+                        method=found[0].method,
+                        confidence=0.50,
+                    )
+                # For store.category, allow store-level JSON-LD/META (>= 0.90) to supersede
+                # lower-confidence product-level fallback, else stay UNVERIFIED.
+                max_conf = max(c.confidence for c in found)
+                top = [c for c in found if c.confidence == max_conf]
+                top_values = {str(c.value).strip() for c in top}
+                if len(top_values) == 1 and max_conf >= 0.90:
+                    best = top[0]
+                    return best
+                return EvidenceRecord(
+                    field=field_name,
+                    value=None,
+                    status=EvidenceStatus.UNVERIFIED,
+                    source_url=found[0].source_url or fallback_url,
+                    observed_at=effective_time,
+                    method=found[0].method,
+                    confidence=0.50,
+                )
+
+            if field_name == "store.country" and unverified:
+                # Preserve unresolved explicit page conflicts (JSON-LD/META/DOM UNVERIFIED)
+                # and never let a URL-only FOUND country override any UNVERIFIED conflict.
+                explicit_uv = [u for u in unverified if u.method != EvidenceMethod.URL]
+                has_explicit_found = any(c.method != EvidenceMethod.URL for c in found)
+                if explicit_uv or not has_explicit_found:
+                    conflict_uv = explicit_uv[0] if explicit_uv else unverified[0]
+                    return EvidenceRecord(
+                        field=field_name,
+                        value=None,
+                        status=EvidenceStatus.UNVERIFIED,
+                        source_url=conflict_uv.source_url or fallback_url,
+                        observed_at=effective_time,
+                        method=conflict_uv.method,
+                        confidence=0.50,
+                    )
+
+            best = max(found, key=lambda c: c.confidence)
+            return best
+
+        if unverified:
+            best_uv = unverified[0]
+            return EvidenceRecord(
+                field=field_name,
+                value=None,
+                status=EvidenceStatus.UNVERIFIED,
+                source_url=best_uv.source_url or fallback_url,
+                observed_at=effective_time,
+                method=best_uv.method,
+                confidence=0.50,
+            )
+
+        return EvidenceRecord(
+            field=field_name,
+            value=None,
+            status=EvidenceStatus.NOT_OBSERVED,
+            source_url=(candidates[0].source_url if candidates else "") or fallback_url,
+            observed_at=effective_time,
+            method=EvidenceMethod.DOM,
+            confidence=self.confidence,
+        )
+
+    def _extract_country(
+        self,
+        soup: BeautifulSoup,
+        source_url: str = "",
+    ) -> tuple[str | None, EvidenceStatus, EvidenceMethod, float]:
+        """Extract unambiguous ISO 3166-1 alpha-2 country code from verifiable evidence.
+
+        Confidence hierarchy: JSON-LD (0.95) > META (0.90) > DOM address (0.85) > ccTLD (0.70).
+        Conflicts between explicit page signals or between explicit signals and non-ambiguous
+        ccTLDs are preserved as UNVERIFIED rather than silently selecting one country.
+        Ambiguous domain-hack ccTLDs (.it, .be, .at, .es, .no, .se) remain UNVERIFIED unless
+        corroborated by page-level evidence.
+        """
+        signals: list[tuple[str, EvidenceMethod, float]] = []
+        had_unverified_explicit = False
+        unverified_method = EvidenceMethod.DOM
+
+        # 1. JSON-LD merchant/store PostalAddress.addressCountry
+        json_countries, json_ambiguous = self._extract_json_ld_countries(soup)
+        if len(json_countries) > 1 or (json_ambiguous and not json_countries):
+            return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.JSON_LD, 0.50
+        if len(json_countries) == 1:
+            signals.append((next(iter(json_countries)), EvidenceMethod.JSON_LD, 0.95))
+
+        # 2. Geo / Business Country Meta Tags
+        meta_country, meta_ambiguous, meta_conflict = self._extract_meta_country(soup)
+        if meta_conflict:
+            return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.META, 0.50
+        if meta_ambiguous and not meta_country:
+            had_unverified_explicit = True
+            unverified_method = EvidenceMethod.META
+        elif meta_country:
+            signals.append((meta_country, EvidenceMethod.META, 0.90))
+
+        # 3. Explicit <address> / footer contact address text (stronger than URL/ccTLD)
+        dom_countries = self._extract_dom_address_countries(soup)
+        if len(dom_countries) > 1:
+            return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.DOM, 0.50
+        if len(dom_countries) == 1:
+            signals.append((next(iter(dom_countries)), EvidenceMethod.DOM, 0.85))
+
+        # 4. ccTLD fallback / cross-check
+        cctld_country, cctld_is_ambiguous = self._extract_cctld_country(source_url)
+        if cctld_country and not cctld_is_ambiguous:
+            signals.append((cctld_country, EvidenceMethod.URL, 0.70))
+
+        # Check all non-ambiguous signals for consistency
+        distinct_countries = {iso for iso, _, _ in signals}
+        if len(distinct_countries) > 1:
+            # Conflict (e.g. JSON-LD says DE while ccTLD says GB, or JSON-LD vs DOM)
+            best_method = max(signals, key=lambda s: s[2])[1]
+            return None, EvidenceStatus.UNVERIFIED, best_method, 0.50
+
+        if len(signals) >= 1:
+            best_iso, best_method, best_conf = max(signals, key=lambda s: s[2])
+            return best_iso, EvidenceStatus.FOUND, best_method, best_conf
+
+        if had_unverified_explicit:
+            return None, EvidenceStatus.UNVERIFIED, unverified_method, 0.50
+
+        if cctld_country and cctld_is_ambiguous:
+            # Domain-hack ccTLD without corroboration -> UNVERIFIED
+            return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.URL, 0.50
+
+        return None, EvidenceStatus.NOT_OBSERVED, EvidenceMethod.DOM, self.confidence
+
+    def _extract_json_ld_countries(self, soup: BeautifulSoup) -> tuple[set[str], bool]:
+        countries: set[str] = set()
+        ambiguous = False
+        scripts = soup.find_all(
+            "script",
+            type=lambda t: t and "application/ld+json" in t.lower(),
+        )
+        for s in scripts:
+            content = s.string or s.get_text()
+            if not content or not content.strip():
+                continue
+            try:
+                data = json.loads(content)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+            found_raw = self._collect_address_countries(data)
+            for raw in found_raw:
+                iso = self._normalize_country_to_iso2(raw)
+                if iso:
+                    countries.add(iso)
+                else:
+                    ambiguous = True
+        return countries, ambiguous
+
+    def _collect_address_countries(self, data: Any) -> list[str]:
+        raw_values: list[str] = []
+        if isinstance(data, list):
+            for item in data:
+                raw_values.extend(self._collect_address_countries(item))
+        elif isinstance(data, dict):
+            if "@graph" in data:
+                raw_values.extend(self._collect_address_countries(data["@graph"]))
+
+            raw_type = data.get("@type", "")
+            type_list = raw_type if isinstance(raw_type, list) else [raw_type]
+            norm_types = {
+                str(t).strip().lower().replace("https://schema.org/", "").replace("http://schema.org/", "")
+                for t in type_list
+                if t
+            }
+
+            # Do NOT recurse into Product / ProductGroup / Brand / Offer objects so product
+            # manufacturer or brand addresses never leak into the store's operating country.
+            product_or_brand_types = {"product", "productgroup", "brand", "offer", "aggregateoffer"}
+            if norm_types and norm_types.intersection(product_or_brand_types):
+                return raw_values
+
+            if "addressCountry" in data:
+                ac = data["addressCountry"]
+                if isinstance(ac, dict):
+                    val = ac.get("name") or ac.get("identifier")
+                    if isinstance(val, str) and val.strip():
+                        raw_values.append(val.strip())
+                elif isinstance(ac, str) and ac.strip():
+                    raw_values.append(ac.strip())
+
+            for nested_key in ("address", "location", "headquarters", "publisher"):
+                if nested_key in data and isinstance(data[nested_key], (dict, list)):
+                    raw_values.extend(self._collect_address_countries(data[nested_key]))
+        return raw_values
+
+    def _extract_meta_country(self, soup: BeautifulSoup) -> tuple[str | None, bool, bool]:
+        """Extract country from all matching geo/business meta tags without hiding conflicts.
+
+        Returns:
+            (iso2_country_or_None, had_unparseable_token, had_conflicting_countries)
+        """
+        meta_specs = (
+            ("name", "geo.country"),
+            ("property", "og:country-name"),
+            ("property", "business:contact_data:country_name"),
+            ("name", "geo.region"),
+        )
+        countries: set[str] = set()
+        ambiguous = False
+        for attr_key, attr_val in meta_specs:
+            tags = soup.find_all(
+                "meta",
+                attrs={attr_key: lambda v, target=attr_val: v and v.strip().lower() == target},
+            )
+            for tag in tags:
+                content = tag.get("content")
+                if not content:
+                    continue
+                raw = str(content).strip()
+                if not raw:
+                    continue
+                if attr_val == "geo.region" and "-" in raw:
+                    raw = raw.split("-", 1)[0].strip()
+                iso = self._normalize_country_to_iso2(raw)
+                if iso:
+                    countries.add(iso)
+                else:
+                    ambiguous = True
+
+        if len(countries) > 1:
+            return None, True, True
+        if len(countries) == 1:
+            return next(iter(countries)), ambiguous, False
+        if ambiguous:
+            return None, True, False
+        return None, False, False
+
+    def _extract_dom_address_countries(self, soup: BeautifulSoup) -> set[str]:
+        countries: set[str] = set()
+        containers = soup.find_all("address")
+        if not containers:
+            containers = soup.select(
+                'footer, [class*="contact-info"], [class*="store-address"], [class*="company-address"]'
+            )
+        for el in containers:
+            text = self._clean_whitespace(el.get_text(" ", strip=True))
+            if not text:
+                continue
+            for country_name, iso in COUNTRY_NAME_TO_ISO2.items():
+                # Skip short 2-3 letter abbreviations in free DOM text to avoid "IN" / "US" pronoun matches
+                if len(country_name) <= 3 or "." in country_name:
+                    continue
+                # Require address separator or explicit location phrase before country name
+                pattern = re.compile(
+                    rf"(?:,\s*|based\s+in\s+|located\s+in\s+|headquartered\s+in\s+|shipped\s+from\s+|ships\s+from\s+)\b{re.escape(country_name)}\b",
+                    re.I,
+                )
+                if pattern.search(text):
+                    countries.add(iso)
+        return countries
+
+    def _extract_cctld_country(self, source_url: str) -> tuple[str | None, bool]:
+        """Return (iso2_code_or_None, is_ambiguous_domain_hack_cctld)."""
+        if not source_url:
+            return None, False
+        host = (urlparse(source_url).hostname or "").lower().rstrip(".")
+        if not host or "." not in host:
+            return None, False
+        for suffix, iso in CCTLD_TO_ISO2:
+            if host.endswith(suffix):
+                return iso, False
+        for suffix, iso in AMBIGUOUS_CCTLD_TO_ISO2.items():
+            if host.endswith(suffix):
+                return iso, True
+        return None, False
+
+    def _normalize_country_to_iso2(self, raw: str | None) -> str | None:
+        if not raw or not isinstance(raw, str):
+            return None
+        cleaned = re.sub(r"\s+", " ", raw).strip().upper()
+        if not cleaned:
+            return None
+        if cleaned == "UK":
+            return "GB"
+        if len(cleaned) == 2 and cleaned in VALID_ISO2_CODES:
+            return cleaned
+        return COUNTRY_NAME_TO_ISO2.get(cleaned)
+
+    def _extract_category(
+        self,
+        soup: BeautifulSoup,
+    ) -> tuple[str | None, EvidenceStatus, EvidenceMethod, float]:
+        """Extract store category strictly from structured metadata, never store name."""
+        # 1. JSON-LD Store/Organization @type subtypes and explicit store category/industry
+        store_cats, product_cats = self._extract_json_ld_categories(soup)
+        if len(store_cats) > 1:
+            return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.JSON_LD, 0.50
+        if len(store_cats) == 1:
+            return next(iter(store_cats)), EvidenceStatus.FOUND, EvidenceMethod.JSON_LD, 0.95
+
+        # 2. Explicit HTML Category Meta Tags
+        meta_cat = self._extract_meta_category(soup)
+        if meta_cat:
+            return meta_cat, EvidenceStatus.FOUND, EvidenceMethod.META, 0.90
+
+        # 3. Consensus from JSON-LD Product.category properties
+        if len(product_cats) > 1:
+            return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.JSON_LD, 0.50
+        if len(product_cats) == 1:
+            return next(iter(product_cats)), EvidenceStatus.FOUND, EvidenceMethod.JSON_LD, 0.80
+
+        return None, EvidenceStatus.NOT_OBSERVED, EvidenceMethod.DOM, self.confidence
+
+    def _extract_json_ld_categories(self, soup: BeautifulSoup) -> tuple[set[str], set[str]]:
+        store_cats: set[str] = set()
+        product_cats: set[str] = set()
+        scripts = soup.find_all(
+            "script",
+            type=lambda t: t and "application/ld+json" in t.lower(),
+        )
+        for s in scripts:
+            content = s.string or s.get_text()
+            if not content or not content.strip():
+                continue
+            try:
+                data = json.loads(content)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+            self._collect_json_ld_categories(data, store_cats, product_cats)
+        return store_cats, product_cats
+
+    def _collect_json_ld_categories(
+        self,
+        data: Any,
+        store_cats: set[str],
+        product_cats: set[str],
+    ) -> None:
+        if isinstance(data, list):
+            for item in data:
+                self._collect_json_ld_categories(item, store_cats, product_cats)
+        elif isinstance(data, dict):
+            if "@graph" in data:
+                self._collect_json_ld_categories(data["@graph"], store_cats, product_cats)
+
+            raw_type = data.get("@type", "")
+            type_list = raw_type if isinstance(raw_type, list) else [raw_type]
+            norm_types = {
+                str(t).strip().lower().replace("https://schema.org/", "").replace("http://schema.org/", "")
+                for t in type_list
+            }
+
+            for t in norm_types:
+                if t in SCHEMA_TYPE_TO_CATEGORY:
+                    store_cats.add(SCHEMA_TYPE_TO_CATEGORY[t])
+
+            store_entity_types = {"organization", "store", "onlinestore", "localbusiness", "website", "brand"}
+            if norm_types.intersection(store_entity_types) or norm_types.intersection(SCHEMA_TYPE_TO_CATEGORY):
+                raw_cat = data.get("category") or data.get("industry")
+                if isinstance(raw_cat, str):
+                    norm = self._normalize_category_text(raw_cat)
+                    if norm:
+                        store_cats.add(norm)
+
+            if "product" in norm_types or "productgroup" in norm_types:
+                raw_pcat = data.get("category")
+                if isinstance(raw_pcat, str):
+                    norm = self._normalize_category_text(raw_pcat)
+                    if norm:
+                        product_cats.add(norm)
+
+    def _extract_meta_category(self, soup: BeautifulSoup) -> str | None:
+        meta_specs = (
+            ("name", "category"),
+            ("property", "og:category"),
+            ("name", "store:category"),
+        )
+        for attr_key, attr_val in meta_specs:
+            tag = soup.find(
+                "meta",
+                attrs={attr_key: lambda v, target=attr_val: v and v.strip().lower() == target},
+            )
+            if tag and tag.get("content"):
+                norm = self._normalize_category_text(str(tag["content"]))
+                if norm:
+                    return norm
+        return None
+
+    def _normalize_category_text(self, raw: str | None) -> str | None:
+        if not raw or not isinstance(raw, str):
+            return None
+        # For hierarchical paths like "Apparel & Accessories > Knitwear", take top-level category
+        top_segment = re.split(r"\s*[>/|]\s*", raw.strip())[0]
+        cleaned = re.sub(r"\s+", " ", top_segment).strip().lower()
+        if not cleaned or len(cleaned) < 2 or cleaned in GENERIC_CATEGORY_NOISE:
+            return None
         return cleaned
 
     def _clean_whitespace(self, text: str | None) -> str:

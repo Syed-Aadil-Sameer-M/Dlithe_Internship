@@ -50,6 +50,10 @@ from scraper_detection.extraction.product_extractor import (
     ExtractedProduct,
     JSONLDProductExtractor,
 )
+from scraper_detection.extraction.statistics_extractor import (
+    ProductStatistics,
+    ProductStatisticsExtractor,
+)
 from scraper_detection.extraction.store_extractor import (
     ExtractedStoreDetails,
     StoreExtractor,
@@ -79,6 +83,7 @@ class StoreExtractionResult:
     sms: SMSDetectionResult | None = None
     reviews: ReviewDetectionResult | None = None
     observations: ExtractedObservations | None = None
+    statistics: ProductStatistics | None = None
     evidence_records: list[EvidenceRecord] = field(default_factory=list)
 
     def get_evidence(self, field_name: str) -> EvidenceRecord | None:
@@ -109,6 +114,16 @@ class StoreExtractionResult:
             "store_about_text": (
                 self.store.records["store.about_text"].value
                 if "store.about_text" in self.store.records
+                else None
+            ),
+            "store_country": (
+                self.store.records["store.country"].value
+                if "store.country" in self.store.records
+                else None
+            ),
+            "store_category": (
+                self.store.records["store.category"].value
+                if "store.category" in self.store.records
                 else None
             ),
             "contact_email": (
@@ -171,6 +186,30 @@ class StoreExtractionResult:
                 else None
             ),
             "product_count": len(self.products),
+            "product_sample_size": (
+                self.statistics.sample_size if self.statistics else len(self.products)
+            ),
+            "priced_sample_size": (
+                self.statistics.priced_sample_size if self.statistics else 0
+            ),
+            "product_count_type": (
+                self.statistics.count_type if self.statistics else "sampled"
+            ),
+            "authoritative_product_count": (
+                self.statistics.authoritative_product_count if self.statistics else None
+            ),
+            "price_min": (
+                self.statistics.price_min if self.statistics else None
+            ),
+            "price_max": (
+                self.statistics.price_max if self.statistics else None
+            ),
+            "price_currency": (
+                self.statistics.price_currency if self.statistics else None
+            ),
+            "product_extraction_method": (
+                self.statistics.extraction_method if self.statistics else None
+            ),
             "total_evidence_records": len(self.evidence_records),
         }
 
@@ -188,6 +227,7 @@ class D3ExtractionPipeline:
         self.contact_social_extractor = ContactSocialExtractor()
         self.json_ld_extractor = JSONLDProductExtractor()
         self.dom_product_extractor = DOMProductExtractor()
+        self.statistics_extractor = ProductStatisticsExtractor()
 
     def process_bundle(self, crawl_bundle: Any) -> StoreExtractionResult:
         """Process a D2 CrawlBundle or record collection and return StoreExtractionResult.
@@ -197,16 +237,19 @@ class D3ExtractionPipeline:
             - A dict representing a CrawlBundle
             - A sequence of CrawlRecord objects
         """
-        # 1. Unpack records and base_url
+        # 1. Unpack records, manifest, and base_url
         records: list[Any] = []
         base_url = ""
+        manifest: Any = None
 
         if hasattr(crawl_bundle, "records") and hasattr(crawl_bundle, "base_url"):
             records = list(crawl_bundle.records or [])
             base_url = str(crawl_bundle.base_url or "")
+            manifest = getattr(crawl_bundle, "manifest", None)
         elif isinstance(crawl_bundle, dict):
             records = list(crawl_bundle.get("records", []))
             base_url = str(crawl_bundle.get("base_url", ""))
+            manifest = crawl_bundle.get("manifest")
         elif isinstance(crawl_bundle, (list, tuple)):
             records = list(crawl_bundle)
             if records:
@@ -240,6 +283,14 @@ class D3ExtractionPipeline:
 
         # 9. Run Product Extraction (JSON-LD first, DOM fallback) across accessible records
         all_products = self._extract_products_from_records(records)
+
+        # 9b. Compute Day 11 Product Statistics (sampled vs authoritative)
+        statistics_result = self.statistics_extractor.extract_statistics(
+            products=all_products,
+            records=records,
+            manifest=manifest,
+            base_url=base_url,
+        )
 
         # 10. Assemble canonical EvidenceRecord collection
         evidence_records: list[EvidenceRecord] = []
@@ -287,6 +338,10 @@ class D3ExtractionPipeline:
             for rec in prod.records.values():
                 evidence_records.append(rec)
 
+        # Product statistics evidence
+        for stat_rec in statistics_result.records.values():
+            evidence_records.append(stat_rec)
+
         # Ensure every produced evidence record has a non-empty source_url
         if base_url:
             for ev in evidence_records:
@@ -304,6 +359,7 @@ class D3ExtractionPipeline:
             sms=sms_result,
             reviews=review_result,
             observations=obs_result,
+            statistics=statistics_result,
             evidence_records=evidence_records,
         )
 

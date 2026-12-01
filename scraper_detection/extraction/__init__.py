@@ -23,6 +23,12 @@ from scraper_detection.extraction.product_extractor import (
     SUPPORTED_PRODUCT_FIELDS,
     extract_products_json_ld,
 )
+from scraper_detection.extraction.statistics_extractor import (
+    SUPPORTED_STATISTICS_FIELDS,
+    ProductStatistics,
+    ProductStatisticsExtractor,
+    extract_product_statistics,
+)
 from scraper_detection.extraction.store_extractor import (
     SUPPORTED_STORE_FIELDS,
     ExtractedStoreDetails,
@@ -52,4 +58,8 @@ __all__ = [
     "ExtractedObservations",
     "ObservationExtractor",
     "extract_observation_signals",
+    "SUPPORTED_STATISTICS_FIELDS",
+    "ProductStatistics",
+    "ProductStatisticsExtractor",
+    "extract_product_statistics",
 ]
