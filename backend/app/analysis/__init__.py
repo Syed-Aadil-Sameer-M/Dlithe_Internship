@@ -15,6 +15,15 @@ from app.analysis.groq_client import (
     NarrativeLLM,
     build_llm,
 )
+from app.analysis.narrative_input import (
+    NarrativeFact,
+    NarrativeInput,
+    NarrativeLimitation,
+    NarrativeScore,
+    ScoreCriterion,
+    build_narrative_input,
+)
+from app.analysis.prompts.narrative import NarrativePrompt, build_prompt
 from app.analysis.evidence_validator import (
     ValidationIssue,
     ValidationResult,
@@ -24,6 +33,14 @@ from app.analysis.evidence_validator import (
 )
 
 __all__ = [
+    "NarrativeFact",
+    "NarrativeInput",
+    "NarrativeLimitation",
+    "NarrativePrompt",
+    "NarrativeScore",
+    "ScoreCriterion",
+    "build_narrative_input",
+    "build_prompt",
     "DisabledLLM",
     "GroqClient",
     "GroqSettings",
