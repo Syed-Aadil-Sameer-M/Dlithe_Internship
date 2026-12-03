@@ -15,6 +15,10 @@ from typing import Any, Iterable, Sequence
 
 from bs4 import BeautifulSoup, Tag
 
+from scraper_detection.detection._utils import (
+    extract_inline_js_text,
+    extract_url_match_target,
+)
 from scraper_detection.schemas.evidence import (
     DetectedTechnologyRecord,
     EvidenceMethod,
@@ -69,7 +73,7 @@ PLATFORM_RULES: tuple[PlatformFingerprintRule, ...] = (
         platform=PLATFORM_SHOPIFY,
         signal_type="script_url",
         indicator_name="shopify_cdn_script",
-        pattern=r"cdn\.shopify\.com/(?:s/files/|shopifycloud/)",
+        pattern=r"(?:^|\.)cdn\.shopify\.com/(?:s/files/|shopifycloud/)",
         strength="strong",
         is_regex=True,
         method=EvidenceMethod.URL,
@@ -78,9 +82,9 @@ PLATFORM_RULES: tuple[PlatformFingerprintRule, ...] = (
         platform=PLATFORM_SHOPIFY,
         signal_type="asset_url",
         indicator_name="shopify_cdn_asset",
-        pattern="cdn.shopify.com",
+        pattern=r"(?:^|\.)cdn\.shopify\.com(?:/|$)",
         strength="strong",
-        is_regex=False,
+        is_regex=True,
         method=EvidenceMethod.URL,
     ),
     PlatformFingerprintRule(
@@ -123,9 +127,9 @@ PLATFORM_RULES: tuple[PlatformFingerprintRule, ...] = (
         platform=PLATFORM_SHOPIFY,
         signal_type="html_class",
         indicator_name="shopify_section_class",
-        pattern="shopify-section",
+        pattern=r"(?<![a-zA-Z0-9_-])shopify-section(?![a-zA-Z0-9_-])",
         strength="strong",
-        is_regex=False,
+        is_regex=True,
         method=EvidenceMethod.DOM,
     ),
     PlatformFingerprintRule(
@@ -595,13 +599,8 @@ class PlatformDetector:
         # Gather meta tags
         meta_tags = soup.find_all("meta")
 
-        # Gather inline scripts text
-        inline_scripts = [
-            s.string or s.get_text()
-            for s in soup.find_all("script")
-            if not s.get("src") and (s.string or s.get_text())
-        ]
-        inline_scripts_blob = "\n".join(inline_scripts)
+        # Gather inline scripts text (JavaScript only, comments stripped)
+        inline_scripts_blob = extract_inline_js_text(soup)
 
         # Gather body classes
         body_tag = soup.find("body")
@@ -611,7 +610,7 @@ class PlatformDetector:
             # 1. script_url rules
             if rule.signal_type == "script_url":
                 for src in script_srcs:
-                    if self._matches_pattern(src, rule.pattern, rule.is_regex):
+                    if self._matches_pattern(extract_url_match_target(src), rule.pattern, rule.is_regex):
                         matched_script_urls_by_platform.setdefault(rule.platform, set()).add(src.lower())
                         matched.append(
                             FingerprintIndicator(
@@ -633,7 +632,7 @@ class PlatformDetector:
                 for asset in all_asset_urls:
                     if asset.lower() in already_matched_scripts:
                         continue
-                    if self._matches_pattern(asset, rule.pattern, rule.is_regex):
+                    if self._matches_pattern(extract_url_match_target(asset), rule.pattern, rule.is_regex):
                         matched.append(
                             FingerprintIndicator(
                                 platform=rule.platform,
@@ -651,6 +650,9 @@ class PlatformDetector:
             # 3. meta_tag rules
             elif rule.signal_type == "meta_tag":
                 for meta in meta_tags:
+                    if rule.indicator_name == "woocommerce_generator_meta":
+                        if str(meta.get("name") or "").strip().lower() != "generator":
+                            continue
                     meta_str = " ".join(
                         f"{k}={v}" for k, v in meta.attrs.items() if isinstance(v, str)
                     )
@@ -701,7 +703,7 @@ class PlatformDetector:
                             observed_at=observed_at,
                         )
                     )
-                else:
+                elif rule.indicator_name != "woocommerce_body_class":
                     # Check if any element in DOM has matching class
                     for el in soup.find_all(attrs={"class": True}):
                         cls_str = " ".join(el.get("class", [])) if isinstance(el.get("class"), list) else str(el.get("class", ""))
@@ -722,12 +724,20 @@ class PlatformDetector:
 
             # 6. html_attribute rules
             elif rule.signal_type == "html_attribute":
-                # Check tag attributes or raw HTML markers
                 has_attr = False
                 for el in soup.find_all(True):
                     for attr_name, attr_val in el.attrs.items():
-                        full_attr = f"{attr_name}={attr_val}"
-                        if self._matches_pattern(full_attr, rule.pattern, rule.is_regex) or self._matches_pattern(attr_name, rule.pattern, rule.is_regex):
+                        attr_val_str = " ".join(str(v) for v in attr_val) if isinstance(attr_val, list) else str(attr_val)
+                        full_attr = f"{attr_name}={attr_val_str}"
+                        if rule.indicator_name == "shopify_section_id":
+                            is_match = attr_name.lower() == "id" and attr_val_str.startswith("shopify-section-")
+                        elif rule.indicator_name == "shopify_data_attribute":
+                            lower_attr = attr_name.lower()
+                            is_match = lower_attr == "data-shopify" or lower_attr.startswith("data-shopify-")
+                        else:
+                            is_match = self._matches_pattern(full_attr, rule.pattern, rule.is_regex) or self._matches_pattern(attr_name, rule.pattern, rule.is_regex)
+
+                        if is_match:
                             matched.append(
                                 FingerprintIndicator(
                                     platform=rule.platform,
@@ -748,37 +758,47 @@ class PlatformDetector:
             # 7. form_action or form_attribute rules
             elif rule.signal_type in ("form_action", "form_attribute"):
                 for form in soup.find_all("form"):
-                    action = form.get("action", "")
-                    if self._matches_pattern(action, rule.pattern, rule.is_regex):
-                        matched.append(
-                            FingerprintIndicator(
-                                platform=rule.platform,
-                                signal_type=rule.signal_type,
-                                indicator_name=rule.indicator_name,
-                                matched_value=action,
-                                strength=rule.strength,
-                                method=rule.method,
-                                source_url=source_url,
-                                observed_at=observed_at,
-                            )
-                        )
-                        break
-                    # Also check inputs inside form
-                    for inp in form.find_all("input"):
-                        inp_str = " ".join(f"{k}={v}" for k, v in inp.attrs.items())
-                        if self._matches_pattern(inp_str, rule.pattern, rule.is_regex):
+                    if rule.signal_type == "form_action":
+                        action = form.get("action", "")
+                        if self._matches_pattern(extract_url_match_target(action), rule.pattern, rule.is_regex):
                             matched.append(
                                 FingerprintIndicator(
                                     platform=rule.platform,
                                     signal_type=rule.signal_type,
                                     indicator_name=rule.indicator_name,
-                                    matched_value=inp_str,
+                                    matched_value=action,
                                     strength=rule.strength,
                                     method=rule.method,
                                     source_url=source_url,
                                     observed_at=observed_at,
                                 )
                             )
+                            break
+                    else:
+                        # Check inputs inside form for form_attribute rules
+                        matched_inp = False
+                        for inp in form.find_all("input"):
+                            inp_str = " ".join(f"{k}={v}" for k, v in inp.attrs.items())
+                            if rule.indicator_name == "magento_form_key":
+                                is_match = str(inp.get("name") or "").strip().lower() == "form_key"
+                            else:
+                                is_match = self._matches_pattern(inp_str, rule.pattern, rule.is_regex)
+                            if is_match:
+                                matched.append(
+                                    FingerprintIndicator(
+                                        platform=rule.platform,
+                                        signal_type=rule.signal_type,
+                                        indicator_name=rule.indicator_name,
+                                        matched_value=inp_str,
+                                        strength=rule.strength,
+                                        method=rule.method,
+                                        source_url=source_url,
+                                        observed_at=observed_at,
+                                    )
+                                )
+                                matched_inp = True
+                                break
+                        if matched_inp:
                             break
 
         return matched

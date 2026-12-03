@@ -19,6 +19,10 @@ from typing import Any, Iterable, Sequence
 
 from bs4 import BeautifulSoup
 
+from scraper_detection.detection._utils import (
+    extract_inline_js_text,
+    extract_url_match_target,
+)
 from scraper_detection.schemas.evidence import (
     DetectedTechnologyRecord,
     EvidenceMethod,
@@ -67,25 +71,25 @@ class MarketingFingerprintIndicator:
 # Structured rule dictionary for Klaviyo & Mailchimp
 MARKETING_RULES: tuple[MarketingFingerprintRule, ...] = (
     # Klaviyo Rules
-    MarketingFingerprintRule(MARKETING_KLAVIYO, "script_url", "klaviyo_onsite_script", r"static\.klaviyo\.com/onsite/js/klaviyo\.js"),
-    MarketingFingerprintRule(MARKETING_KLAVIYO, "script_url", "klaviyo_cdn_script", r"(?:static-tracking\.klaviyo\.com|(?:fast\.)?a\.klaviyo\.com)"),
-    MarketingFingerprintRule(MARKETING_KLAVIYO, "form_action", "klaviyo_subscribe_action", r"manage\.kmail-lists\.com/subscriptions/subscribe", method=EvidenceMethod.DOM),
-    MarketingFingerprintRule(MARKETING_KLAVIYO, "form_action", "klaviyo_ajax_action", r"manage\.kmail-lists\.com/ajax/subscriptions/subscribe", method=EvidenceMethod.DOM),
-    MarketingFingerprintRule(MARKETING_KLAVIYO, "dom_element", "klaviyo_form_class", r"\bklaviyo-form(?:-[a-zA-Z0-9_-]+)?\b", strength="medium", method=EvidenceMethod.DOM),
-    MarketingFingerprintRule(MARKETING_KLAVIYO, "dom_element", "klaviyo_bis_trigger", r"\bklaviyo-bis-trigger\b", strength="medium", method=EvidenceMethod.DOM),
+    MarketingFingerprintRule(MARKETING_KLAVIYO, "script_url", "klaviyo_onsite_script", r"(?:^|\.)static\.klaviyo\.com/onsite/js/klaviyo\.js"),
+    MarketingFingerprintRule(MARKETING_KLAVIYO, "script_url", "klaviyo_cdn_script", r"(?:^|\.)(?:static-tracking\.klaviyo\.com|(?:fast\.)?a\.klaviyo\.com)(?:/|$)"),
+    MarketingFingerprintRule(MARKETING_KLAVIYO, "form_action", "klaviyo_subscribe_action", r"(?:^|\.)manage\.kmail-lists\.com/subscriptions/subscribe", method=EvidenceMethod.DOM),
+    MarketingFingerprintRule(MARKETING_KLAVIYO, "form_action", "klaviyo_ajax_action", r"(?:^|\.)manage\.kmail-lists\.com/ajax/subscriptions/subscribe", method=EvidenceMethod.DOM),
+    MarketingFingerprintRule(MARKETING_KLAVIYO, "dom_element", "klaviyo_form_class", r"(?<![a-zA-Z0-9_-])klaviyo-form(?:-[a-zA-Z0-9_-]+)?(?![a-zA-Z0-9_-])", strength="medium", method=EvidenceMethod.DOM),
+    MarketingFingerprintRule(MARKETING_KLAVIYO, "dom_element", "klaviyo_bis_trigger", r"(?<![a-zA-Z0-9_-])klaviyo-bis-trigger(?![a-zA-Z0-9_-])", strength="medium", method=EvidenceMethod.DOM),
     MarketingFingerprintRule(MARKETING_KLAVIYO, "inline_script", "klaviyo_learnq_push", r"(?:_learnq\s*\.\s*push\b|_learnq\s*=\s*window\._learnq)", strength="medium", method=EvidenceMethod.REGEX),
-    MarketingFingerprintRule(MARKETING_KLAVIYO, "inline_script", "klaviyo_identify_call", r"klaviyo\s*\.\s*(?:identify|track)\b", strength="medium", method=EvidenceMethod.REGEX),
+    MarketingFingerprintRule(MARKETING_KLAVIYO, "inline_script", "klaviyo_identify_call", r"\bklaviyo\s*\.\s*(?:identify|track)\b", strength="medium", method=EvidenceMethod.REGEX),
 
     # Mailchimp Rules
-    MarketingFingerprintRule(MARKETING_MAILCHIMP, "script_url", "mailchimp_chimpstatic", r"chimpstatic\.com"),
-    MarketingFingerprintRule(MARKETING_MAILCHIMP, "script_url", "mailchimp_embed_js", r"downloads\.mailchimp\.com/js/signup-forms/popup/embed\.js"),
-    MarketingFingerprintRule(MARKETING_MAILCHIMP, "script_url", "mailchimp_validator_js", r"s3\.amazonaws\.com/downloads\.mailchimp\.com/js/mc-validate\.js"),
-    MarketingFingerprintRule(MARKETING_MAILCHIMP, "form_action", "mailchimp_subscribe_action", r"[a-zA-Z0-9\-]+\.list-manage\.com/subscribe/post", method=EvidenceMethod.DOM),
-    MarketingFingerprintRule(MARKETING_MAILCHIMP, "dom_element", "mailchimp_embed_signup", r"\bmc_embed_signup\b", strength="medium", method=EvidenceMethod.DOM),
-    MarketingFingerprintRule(MARKETING_MAILCHIMP, "dom_element", "mailchimp_field_group", r"\bmc-field-group\b", strength="medium", method=EvidenceMethod.DOM),
-    MarketingFingerprintRule(MARKETING_MAILCHIMP, "dom_element", "mailchimp_embedded_subscribe", r"\bmc-embedded-subscribe\b", strength="medium", method=EvidenceMethod.DOM),
+    MarketingFingerprintRule(MARKETING_MAILCHIMP, "script_url", "mailchimp_chimpstatic", r"(?:^|\.)chimpstatic\.com(?:/|$)"),
+    MarketingFingerprintRule(MARKETING_MAILCHIMP, "script_url", "mailchimp_embed_js", r"(?:^|\.)downloads\.mailchimp\.com/js/signup-forms/popup/embed\.js"),
+    MarketingFingerprintRule(MARKETING_MAILCHIMP, "script_url", "mailchimp_validator_js", r"(?:^|\.)s3\.amazonaws\.com/downloads\.mailchimp\.com/js/mc-validate\.js"),
+    MarketingFingerprintRule(MARKETING_MAILCHIMP, "form_action", "mailchimp_subscribe_action", r"(?:^|\.)[a-zA-Z0-9\-]+\.list-manage\.com/subscribe/post", method=EvidenceMethod.DOM),
+    MarketingFingerprintRule(MARKETING_MAILCHIMP, "dom_element", "mailchimp_embed_signup", r"(?<![a-zA-Z0-9_-])mc_embed_signup(?![a-zA-Z0-9_-])", strength="medium", method=EvidenceMethod.DOM),
+    MarketingFingerprintRule(MARKETING_MAILCHIMP, "dom_element", "mailchimp_field_group", r"(?<![a-zA-Z0-9_-])mc-field-group(?![a-zA-Z0-9_-])", strength="medium", method=EvidenceMethod.DOM),
+    MarketingFingerprintRule(MARKETING_MAILCHIMP, "dom_element", "mailchimp_embedded_subscribe", r"(?<![a-zA-Z0-9_-])mc-embedded-subscribe(?![a-zA-Z0-9_-])", strength="medium", method=EvidenceMethod.DOM),
     MarketingFingerprintRule(MARKETING_MAILCHIMP, "inline_script", "mailchimp_fnames_array", r"window\s*\.\s*fnames\s*=\s*new\s+Array", strength="medium", method=EvidenceMethod.REGEX),
-    MarketingFingerprintRule(MARKETING_MAILCHIMP, "inline_script", "mailchimp_eval_scripts", r"mc\s*\.\s*evalScripts", strength="medium", method=EvidenceMethod.REGEX),
+    MarketingFingerprintRule(MARKETING_MAILCHIMP, "inline_script", "mailchimp_eval_scripts", r"\bmc\s*\.\s*evalScripts\b", strength="medium", method=EvidenceMethod.REGEX),
 )
 
 
@@ -104,6 +108,7 @@ class MarketingDetectionResult:
     raw_indicators: list[MarketingFingerprintIndicator] = field(default_factory=list)
     detector_version: str = DETECTOR_VERSION
     rule_version: str = RULE_VERSION
+    unverified_platforms: list[str] = field(default_factory=list)
 
     def to_evidence(self) -> EvidenceRecord:
         return self.evidence
@@ -335,8 +340,7 @@ class MarketingDetector:
         if extra_form_actions:
             form_actions.extend(a.strip() for a in extra_form_actions if a and a.strip())
 
-        inline_scripts = [s.get_text() for s in soup.find_all("script") if not s.get("src") and s.get_text()]
-        inline_blob = "\n".join(inline_scripts)
+        inline_blob = extract_inline_js_text(soup)
 
         dom_elements = [
             f"id={el.get('id', '')} class={' '.join(el.get('class', [])) if isinstance(el.get('class'), list) else str(el.get('class', ''))}"
@@ -361,12 +365,12 @@ class MarketingDetector:
         for rule in self.rules:
             if rule.signal_type == "script_url":
                 for src in script_srcs:
-                    if self._matches_pattern(src, rule.pattern, rule.is_regex):
+                    if self._matches_pattern(extract_url_match_target(src), rule.pattern, rule.is_regex):
                         add_indicator(rule, src)
                         break
             elif rule.signal_type == "form_action":
                 for action in form_actions:
-                    if self._matches_pattern(action, rule.pattern, rule.is_regex):
+                    if self._matches_pattern(extract_url_match_target(action), rule.pattern, rule.is_regex):
                         add_indicator(rule, action)
                         break
             elif rule.signal_type == "inline_script":
@@ -405,6 +409,7 @@ class MarketingDetector:
                 raw_by_platform[ind.platform].append(ind)
 
         detected_platforms: list[str] = []
+        unverified_platforms: list[str] = []
         confidence_breakdown: dict[str, Any] = {}
         detected_technologies: list[DetectedTechnologyRecord] = []
         best_conf = 0.0
@@ -429,36 +434,38 @@ class MarketingDetector:
                 conf = 0.85
                 qualification = "Public script and form action detected (presence verified; active store configuration not proved)"
                 method = EvidenceMethod.URL
+                status = EvidenceStatus.FOUND
             elif has_form:
                 conf = 0.80
                 qualification = "Public form action detected (presence verified; active store configuration not proved)"
                 method = EvidenceMethod.DOM
+                status = EvidenceStatus.FOUND
             elif has_script:
                 conf = 0.75
                 qualification = "Public script marker detected (presence verified; active store configuration not proved)"
                 method = EvidenceMethod.URL
+                status = EvidenceStatus.FOUND
             elif has_medium:
                 conf = 0.60
-                qualification = "Public DOM/script variable indicator detected (weak evidence; active store configuration not proved)"
+                qualification = "Public DOM/script variable indicator detected (unverified/possible presence; active store configuration not proved)"
                 method = inds[0].method
+                status = EvidenceStatus.UNVERIFIED
             else:
                 conf = 0.50
-                qualification = "Weak/ambiguous indicator detected"
+                qualification = "Weak/ambiguous indicator detected (unverified/inconclusive)"
                 method = inds[0].method
-
-            detected_platforms.append(platform_name)
-            if conf > best_conf:
-                best_conf = conf
-                best_method = method
+                status = EvidenceStatus.UNVERIFIED
 
             platform_source_urls = list(
                 dict.fromkeys(i.source_url for i in raw_inds if i.source_url)
             )
             tech_source_url = platform_source_urls[0] if platform_source_urls else source_url
-            tech_evidence = "; ".join(
-                f"{i.signal_type}:{i.indicator_name}={i.matched_value}" for i in inds
-            )[:500]
-            if conf >= 0.70:
+
+            if status == EvidenceStatus.FOUND and conf >= 0.70:
+                detected_platforms.append(platform_name)
+                tech_evidence = "; ".join(
+                    f"{i.signal_type}:{i.indicator_name}={i.matched_value}" for i in inds
+                )[:500]
                 detected_technologies.append(
                     DetectedTechnologyRecord(
                         category="marketing",
@@ -468,10 +475,17 @@ class MarketingDetector:
                         source_url=tech_source_url,
                     )
                 )
+            else:
+                unverified_platforms.append(platform_name)
+
+            if conf > best_conf:
+                best_conf = conf
+                best_method = method
 
             confidence_breakdown[platform_name] = {
-                "detected": True,
+                "detected": status == EvidenceStatus.FOUND,
                 "confidence": conf,
+                "status": status.value,
                 "indicators": [i.indicator_name for i in inds],
                 "active_usage_proved": False,
                 "qualification": qualification,
@@ -485,6 +499,12 @@ class MarketingDetector:
             primary_conf = best_conf
             primary_method = best_method
             qualification_str = f"Detected public markers for {primary_val} (presence only; active store usage not proved)"
+        elif unverified_platforms:
+            primary_val = None
+            primary_status = EvidenceStatus.UNVERIFIED
+            primary_conf = best_conf
+            primary_method = best_method
+            qualification_str = f"Possible unverified markers for {', '.join(unverified_platforms)} (inconclusive)"
         else:
             primary_val = None
             primary_status = EvidenceStatus.NOT_OBSERVED
@@ -514,6 +534,7 @@ class MarketingDetector:
             raw_indicators=list(effective_raw),
             detector_version=DETECTOR_VERSION,
             rule_version=RULE_VERSION,
+            unverified_platforms=unverified_platforms,
         )
 
     def _build_status_result(
@@ -545,6 +566,7 @@ class MarketingDetector:
             raw_indicators=[],
             detector_version=DETECTOR_VERSION,
             rule_version=RULE_VERSION,
+            unverified_platforms=[],
         )
 
     @staticmethod

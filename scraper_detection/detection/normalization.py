@@ -26,7 +26,6 @@ CANONICAL_TECHNOLOGY_ALIASES: dict[str, tuple[str, str]] = {
     "shopify": ("Shopify", "ecommerce"),
     "cdn.shopify.com": ("Shopify", "ecommerce"),
     "woocommerce": ("WooCommerce", "ecommerce"),
-    "woo": ("WooCommerce", "ecommerce"),
     "magento": ("Magento", "ecommerce"),
     "adobe commerce": ("Magento", "ecommerce"),
     # Marketing
@@ -34,6 +33,7 @@ CANONICAL_TECHNOLOGY_ALIASES: dict[str, tuple[str, str]] = {
     "mailchimp": ("Mailchimp", "marketing"),
     # SMS
     "smsbump": ("SMSBump", "sms"),
+    "smsbump.com": ("SMSBump", "sms"),
     "smsbump.yotpo.com": ("SMSBump", "sms"),
     "yotpo smsbump": ("SMSBump", "sms"),
     "smsbump by yotpo": ("SMSBump", "sms"),
@@ -48,15 +48,21 @@ CANONICAL_TECHNOLOGY_ALIASES: dict[str, tuple[str, str]] = {
 }
 
 
+def _host_matches_domain(host: str, domain: str) -> bool:
+    """Return True if host equals domain or is a direct subdomain of domain."""
+    return host == domain or host.endswith(f".{domain}")
+
+
 def normalize_technology_name(
     raw_name: str,
     category: str | None = None,
 ) -> tuple[str, str]:
-    """Resolve a technology name or alias to (canonical_name, category).
+    """Resolve a technology name or alias to (canonical_name, canonical_or_fallback_category).
 
-    Checks exact normalized aliases first (including domain aliases such as
-    'smsbump.yotpo.com' -> 'SMSBump'), and falls back conservatively without
-    merging SMSBump with Yotpo.
+    Known canonical technologies enforce their canonical category regardless of an
+    explicit override so aliases never split across inconsistent categories. Domain
+    matching checks exact hosts/subdomains and evaluates SMSBump before Yotpo so
+    'smsbump.yotpo.com' never resolves to Yotpo.
     """
     cleaned = (raw_name or "").strip()
     if not cleaned:
@@ -65,17 +71,31 @@ def normalize_technology_name(
     lowered = cleaned.lower()
     if lowered in CANONICAL_TECHNOLOGY_ALIASES:
         canon_name, canon_cat = CANONICAL_TECHNOLOGY_ALIASES[lowered]
-        return canon_name, (category or canon_cat).strip().lower()
+        return canon_name, canon_cat
 
-    # Check if raw_name is a URL/host containing an explicit domain alias
+    # Check if raw_name is a URL or host matching an explicit canonical domain.
     # Evaluate smsbump BEFORE yotpo so smsbump.yotpo.com never resolves to Yotpo.
-    host = (urlparse(lowered).hostname or lowered) if "://" in lowered else lowered
-    if "smsbump.yotpo.com" in host or host == "smsbump" or host.startswith("smsbump."):
-        return "SMSBump", (category or "sms").strip().lower()
-    if "stamped.io" in host:
-        return "Stamped", (category or "review").strip().lower()
-    if "judge.me" in host:
-        return "Judge.me", (category or "review").strip().lower()
+    host = ""
+    if "://" in lowered:
+        host = (urlparse(lowered).hostname or "").strip(".")
+    elif "/" in lowered:
+        host = (urlparse(f"https://{lowered}").hostname or "").strip(".")
+    elif "." in lowered and " " not in lowered:
+        host = lowered.strip(".")
+
+    if host:
+        if (
+            host == "smsbump"
+            or _host_matches_domain(host, "smsbump.com")
+            or _host_matches_domain(host, "smsbump.yotpo.com")
+        ):
+            return "SMSBump", "sms"
+        if _host_matches_domain(host, "stamped.io"):
+            return "Stamped", "review"
+        if _host_matches_domain(host, "judge.me"):
+            return "Judge.me", "review"
+        if _host_matches_domain(host, "yotpo.com"):
+            return "Yotpo", "review"
 
     return cleaned, (category or "other").strip().lower()
 

@@ -20,6 +20,11 @@ from typing import Any, Iterable, Sequence
 
 from bs4 import BeautifulSoup
 
+from scraper_detection.detection._utils import (
+    extract_inline_js_text,
+    extract_url_match_target,
+    is_disabled_attr_value,
+)
 from scraper_detection.schemas.evidence import (
     DetectedTechnologyRecord,
     EvidenceMethod,
@@ -69,20 +74,20 @@ SMS_RULES: tuple[SMSFingerprintRule, ...] = (
     # Script URL markers
     SMSFingerprintRule(
         SMS_SMSBUMP, "script_url", "smsbump_cdn_script",
-        r"(?:cdn\.)?smsbump\.com/(?:shopify|assets|view|widget|js)/",
+        r"(?:^|\.)(?:cdn\.)?smsbump\.com/(?:shopify|assets|view|widget|js)/",
     ),
     SMSFingerprintRule(
         SMS_SMSBUMP, "script_url", "smsbump_vendor_script",
-        r"(?:cdn\.)?smsbump\.com",
+        r"(?:^|\.)(?:cdn\.)?smsbump\.com(?:/|$)",
     ),
     SMSFingerprintRule(
         SMS_SMSBUMP, "script_url", "smsbump_yotpo_script",
-        r"smsbump\.yotpo\.com",
+        r"(?:^|\.)smsbump\.yotpo\.com(?:/|$)",
     ),
     # DOM Element / Container markers
     SMSFingerprintRule(
         SMS_SMSBUMP, "dom_element", "smsbump_form_widget",
-        r"\bsmsbump-(?:subscription-form|checkout|widget|embed-form|floating-widget)\b",
+        r"(?<![a-zA-Z0-9_-])smsbump-(?:subscription-form|checkout|widget|embed-form|floating-widget)(?![a-zA-Z0-9_-])",
         method=EvidenceMethod.DOM,
     ),
     SMSFingerprintRule(
@@ -100,7 +105,7 @@ SMS_RULES: tuple[SMSFingerprintRule, ...] = (
     # Weak DOM markers
     SMSFingerprintRule(
         SMS_SMSBUMP, "dom_element", "smsbump_generic_class",
-        r"\bsmsbump\b",
+        r"(?<![a-zA-Z0-9_-])smsbump(?![a-zA-Z0-9_-])",
         strength="weak",
         method=EvidenceMethod.DOM,
     ),
@@ -340,9 +345,8 @@ class SMSDetector:
         if extra_script_urls:
             script_srcs.extend(s.strip() for s in extra_script_urls if s and s.strip())
 
-        # Inline scripts
-        inline_scripts = [s.get_text() for s in soup.find_all("script") if not s.get("src") and s.get_text()]
-        inline_blob = "\n".join(inline_scripts)
+        # Inline scripts (JavaScript only, comments stripped)
+        inline_blob = extract_inline_js_text(soup)
 
         # DOM classes and IDs
         dom_elements = [
@@ -350,12 +354,15 @@ class SMSDetector:
             for el in soup.find_all(lambda tag: tag.get("class") or tag.get("id"))
         ]
 
-        # DOM data attributes
+        # DOM data attributes (ignore explicit false/disabled values)
         dom_attrs: list[str] = []
         for tag in soup.find_all(True):
             for attr in tag.attrs:
                 if attr.startswith("data-smsbump"):
-                    dom_attrs.append(f"{attr}={tag.attrs[attr]}")
+                    attr_val = tag.attrs[attr]
+                    if is_disabled_attr_value(attr_val):
+                        continue
+                    dom_attrs.append(f"{attr}={attr_val}")
 
         def add_indicator(rule: SMSFingerprintRule, val: str):
             matched.append(
@@ -375,7 +382,7 @@ class SMSDetector:
         for rule in self.rules:
             if rule.signal_type == "script_url":
                 for src in script_srcs:
-                    if self._matches_pattern(src, rule.pattern, rule.is_regex):
+                    if self._matches_pattern(extract_url_match_target(src), rule.pattern, rule.is_regex):
                         add_indicator(rule, src)
                         break
             elif rule.signal_type == "dom_element":

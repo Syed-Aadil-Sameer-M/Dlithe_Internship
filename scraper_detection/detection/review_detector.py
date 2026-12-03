@@ -25,6 +25,11 @@ from typing import Any, Iterable, Sequence
 
 from bs4 import BeautifulSoup
 
+from scraper_detection.detection._utils import (
+    extract_inline_js_text,
+    extract_url_match_target,
+    is_disabled_attr_value,
+)
 from scraper_detection.schemas.evidence import (
     DetectedTechnologyRecord,
     EvidenceMethod,
@@ -86,15 +91,15 @@ REVIEW_RULES: tuple[ReviewFingerprintRule, ...] = (
     # =========================================================================
     ReviewFingerprintRule(
         REVIEW_YOTPO, "script_url", "yotpo_staticw2_script",
-        r"staticw2\.yotpo\.com",
+        r"(?:^|\.)staticw2\.yotpo\.com(?:/|$)",
     ),
     ReviewFingerprintRule(
         REVIEW_YOTPO, "script_url", "yotpo_widgetsrepository_script",
-        r"cdn-widgetsrepository\.yotpo\.com",
+        r"(?:^|\.)cdn-widgetsrepository\.yotpo\.com(?:/|$)",
     ),
     ReviewFingerprintRule(
         REVIEW_YOTPO, "dom_element", "yotpo_widget_class",
-        r"\byotpo-(?:reviews-widget|main-widget|bottomline|star-ratings-widget|widget-instance)\b",
+        r"(?<![a-zA-Z0-9_-])yotpo-(?:reviews-widget|main-widget|bottomline|star-ratings-widget|widget-instance)(?![a-zA-Z0-9_-])",
         method=EvidenceMethod.DOM,
     ),
     ReviewFingerprintRule(
@@ -110,7 +115,7 @@ REVIEW_RULES: tuple[ReviewFingerprintRule, ...] = (
     ),
     ReviewFingerprintRule(
         REVIEW_YOTPO, "dom_element", "yotpo_generic_class",
-        r"\byotpo\b",
+        r"(?<![a-zA-Z0-9_-])yotpo(?![a-zA-Z0-9_-])",
         strength="weak",
         method=EvidenceMethod.DOM,
     ),
@@ -120,11 +125,11 @@ REVIEW_RULES: tuple[ReviewFingerprintRule, ...] = (
     # =========================================================================
     ReviewFingerprintRule(
         REVIEW_OKENDO, "script_url", "okendo_cdn_script",
-        r"cdn\.okendo\.io",
+        r"(?:^|\.)cdn\.okendo\.io(?:/|$)",
     ),
     ReviewFingerprintRule(
         REVIEW_OKENDO, "dom_element", "okendo_widget_class",
-        r"\b(?:okeReviews|oke-widget|oke-star-rating|okeReviews-widget-holder)\b",
+        r"(?<![a-zA-Z0-9_-])(?:okeReviews|oke-widget|oke-star-rating|okeReviews-widget-holder)(?![a-zA-Z0-9_-])",
         method=EvidenceMethod.DOM,
     ),
     ReviewFingerprintRule(
@@ -140,7 +145,7 @@ REVIEW_RULES: tuple[ReviewFingerprintRule, ...] = (
     ),
     ReviewFingerprintRule(
         REVIEW_OKENDO, "dom_element", "okendo_generic_class",
-        r"\boke-[a-z0-9_-]+\b",
+        r"(?<![a-zA-Z0-9_-])oke-(?:reviews|widget|star|media|badge|rating)[a-z0-9_-]*(?![a-zA-Z0-9_-])",
         strength="weak",
         method=EvidenceMethod.DOM,
     ),
@@ -150,15 +155,15 @@ REVIEW_RULES: tuple[ReviewFingerprintRule, ...] = (
     # =========================================================================
     ReviewFingerprintRule(
         REVIEW_STAMPED, "script_url", "stamped_cdn_script",
-        r"(?:cdn1?\.)?stamped\.io/(?:files|js)/",
+        r"(?:^|\.)(?:cdn1?\.)?stamped\.io/(?:files|js)/",
     ),
     ReviewFingerprintRule(
         REVIEW_STAMPED, "script_url", "stamped_azure_cdn",
-        r"cdn-stamped-io\.azureedge\.net",
+        r"(?:^|\.)cdn-stamped-io\.azureedge\.net(?:/|$)",
     ),
     ReviewFingerprintRule(
         REVIEW_STAMPED, "dom_element", "stamped_widget_container",
-        r"\bstamped-(?:main-widget|reviews-widget|badge|carousel)\b|id=stamped-main-widget",
+        r"(?<![a-zA-Z0-9_-])stamped-(?:main-widget|reviews-widget|reviews-badge|carousel)(?![a-zA-Z0-9_-])|id=stamped-main-widget",
         method=EvidenceMethod.DOM,
     ),
     ReviewFingerprintRule(
@@ -174,7 +179,7 @@ REVIEW_RULES: tuple[ReviewFingerprintRule, ...] = (
     ),
     ReviewFingerprintRule(
         REVIEW_STAMPED, "dom_element", "stamped_generic_class",
-        r"\bstamped\b",
+        r"(?<![a-zA-Z0-9_-])stamped(?![a-zA-Z0-9_-])",
         strength="weak",
         method=EvidenceMethod.DOM,
     ),
@@ -184,11 +189,11 @@ REVIEW_RULES: tuple[ReviewFingerprintRule, ...] = (
     # =========================================================================
     ReviewFingerprintRule(
         REVIEW_JUDGEME, "script_url", "judgeme_cdn_script",
-        r"cdn\.judge\.me",
+        r"(?:^|\.)cdn\.judge\.me(?:/|$)",
     ),
     ReviewFingerprintRule(
         REVIEW_JUDGEME, "dom_element", "judgeme_widget_class",
-        r"\bjdgm-(?:widget|rev-widg|badge|all-reviews-widget|carousel)\b",
+        r"(?<![a-zA-Z0-9_-])jdgm-(?:widget|rev-widg|badge|all-reviews-widget|carousel)(?![a-zA-Z0-9_-])",
         method=EvidenceMethod.DOM,
     ),
     ReviewFingerprintRule(
@@ -204,7 +209,7 @@ REVIEW_RULES: tuple[ReviewFingerprintRule, ...] = (
     ),
     ReviewFingerprintRule(
         REVIEW_JUDGEME, "dom_element", "judgeme_generic_class",
-        r"\bjdgm\b",
+        r"(?<![a-zA-Z0-9_-])jdgm(?![a-zA-Z0-9_-])",
         strength="weak",
         method=EvidenceMethod.DOM,
     ),
@@ -444,9 +449,8 @@ class ReviewAppDetector:
         if extra_script_urls:
             script_srcs.extend(s.strip() for s in extra_script_urls if s and s.strip())
 
-        # Inline scripts
-        inline_scripts = [s.get_text() for s in soup.find_all("script") if not s.get("src") and s.get_text()]
-        inline_blob = "\n".join(inline_scripts)
+        # Inline scripts (JavaScript only, comments stripped)
+        inline_blob = extract_inline_js_text(soup)
 
         # DOM classes and IDs
         dom_elements = [
@@ -454,7 +458,7 @@ class ReviewAppDetector:
             for el in soup.find_all(lambda tag: tag.get("class") or tag.get("id"))
         ]
 
-        # DOM data attributes
+        # DOM data attributes (ignore explicit false/disabled values)
         dom_attrs: list[str] = []
         for tag in soup.find_all(True):
             for attr in tag.attrs:
@@ -464,7 +468,10 @@ class ReviewAppDetector:
                     or attr.startswith("data-stamped")
                     or attr.startswith("data-jdgm")
                 ):
-                    dom_attrs.append(f"{attr}={tag.attrs[attr]}")
+                    attr_val = tag.attrs[attr]
+                    if is_disabled_attr_value(attr_val):
+                        continue
+                    dom_attrs.append(f"{attr}={attr_val}")
 
         def add_indicator(rule: ReviewFingerprintRule, val: str):
             matched.append(
@@ -484,7 +491,7 @@ class ReviewAppDetector:
         for rule in self.rules:
             if rule.signal_type == "script_url":
                 for src in script_srcs:
-                    if self._matches_pattern(src, rule.pattern, rule.is_regex):
+                    if self._matches_pattern(extract_url_match_target(src), rule.pattern, rule.is_regex):
                         add_indicator(rule, src)
                         break
             elif rule.signal_type == "dom_element":
