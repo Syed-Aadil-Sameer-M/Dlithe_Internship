@@ -200,7 +200,7 @@ def test_sampled_count_never_reported_as_authoritative():
     assert res.statistics.price_max == 60.0
     assert res.statistics.price_currency == "USD"
 
-    count_ev = res.get_evidence("catalog.product_count")
+    count_ev = res.get_evidence("product_count_estimate")
     assert count_ev is not None
     assert count_ev.status == EvidenceStatus.UNVERIFIED
     assert count_ev.value is None
@@ -239,9 +239,9 @@ def test_authoritative_count_from_json_ld_collection_and_pagination():
     assert res_a.statistics.authoritative_product_count == 148
     assert res_a.statistics.sample_size == 1
     assert res_a.statistics.is_authoritative is True
-    assert res_a.get_evidence("catalog.product_count").status == EvidenceStatus.FOUND
-    assert res_a.get_evidence("catalog.product_count").value == 148
-    assert res_a.get_evidence("catalog.product_count").method == EvidenceMethod.JSON_LD
+    assert res_a.get_evidence("product_count_estimate").status == EvidenceStatus.FOUND
+    assert res_a.get_evidence("product_count_estimate").value == 148
+    assert res_a.get_evidence("product_count_estimate").method == EvidenceMethod.JSON_LD
 
     # Case B: Pagination total on collection page ("Showing 1-24 of 184 products")
     pag_bundle = CrawlBundle(
@@ -424,9 +424,9 @@ def test_mixed_currencies_never_combined_into_one_range():
     assert stats.price_min is None
     assert stats.price_max is None
     assert stats.price_currency is None
-    assert stats.get_record("catalog.price_currency").status == EvidenceStatus.UNVERIFIED
-    assert stats.get_record("catalog.price_min").status == EvidenceStatus.UNVERIFIED
-    assert stats.get_record("catalog.price_max").status == EvidenceStatus.UNVERIFIED
+    assert stats.get_record("price_currency").status == EvidenceStatus.UNVERIFIED
+    assert stats.get_record("price_min").status == EvidenceStatus.UNVERIFIED
+    assert stats.get_record("price_max").status == EvidenceStatus.UNVERIFIED
 
 
 # ============================================================================
@@ -442,14 +442,14 @@ def test_missing_and_ambiguous_currency():
     ]
     amb_stats = extract_product_statistics(amb_products, base_url="https://shop.example.com")
     assert amb_stats.price_currency is None
-    assert amb_stats.get_record("catalog.price_currency").status == EvidenceStatus.UNVERIFIED
+    assert amb_stats.get_record("price_currency").status == EvidenceStatus.UNVERIFIED
     assert amb_stats.priced_sample_size == 2
     assert amb_stats.price_min is None
     assert amb_stats.price_max is None
-    assert amb_stats.get_record("catalog.price_min").status == EvidenceStatus.UNVERIFIED
-    assert amb_stats.get_record("catalog.price_min").value is None
-    assert amb_stats.get_record("catalog.price_max").status == EvidenceStatus.UNVERIFIED
-    assert amb_stats.get_record("catalog.price_max").value is None
+    assert amb_stats.get_record("price_min").status == EvidenceStatus.UNVERIFIED
+    assert amb_stats.get_record("price_min").value is None
+    assert amb_stats.get_record("price_max").status == EvidenceStatus.UNVERIFIED
+    assert amb_stats.get_record("price_max").value is None
 
     # Missing currency
     no_curr_products = [
@@ -457,14 +457,14 @@ def test_missing_and_ambiguous_currency():
     ]
     no_curr_stats = extract_product_statistics(no_curr_products, base_url="https://shop.example.com")
     assert no_curr_stats.price_currency is None
-    assert no_curr_stats.get_record("catalog.price_currency").status == EvidenceStatus.NOT_OBSERVED
+    assert no_curr_stats.get_record("price_currency").status == EvidenceStatus.NOT_OBSERVED
     assert no_curr_stats.priced_sample_size == 1
     assert no_curr_stats.price_min is None
     assert no_curr_stats.price_max is None
-    assert no_curr_stats.get_record("catalog.price_min").status == EvidenceStatus.UNVERIFIED
-    assert no_curr_stats.get_record("catalog.price_min").value is None
-    assert no_curr_stats.get_record("catalog.price_max").status == EvidenceStatus.UNVERIFIED
-    assert no_curr_stats.get_record("catalog.price_max").value is None
+    assert no_curr_stats.get_record("price_min").status == EvidenceStatus.UNVERIFIED
+    assert no_curr_stats.get_record("price_min").value is None
+    assert no_curr_stats.get_record("price_max").status == EvidenceStatus.UNVERIFIED
+    assert no_curr_stats.get_record("price_max").value is None
 
 
 # ============================================================================
@@ -494,7 +494,7 @@ def test_zero_products_and_inaccessible_pages():
     assert empty_res.statistics.price_currency is None
     assert empty_res.statistics.extraction_method is None
     assert empty_res.statistics.count_type == "sampled"
-    assert empty_res.get_evidence("catalog.product_count").status == EvidenceStatus.NOT_OBSERVED
+    assert empty_res.get_evidence("product_count_estimate").status == EvidenceStatus.NOT_OBSERVED
 
     # All inaccessible pages -> Blocked > Unavailable > Error
     blocked_bundle = CrawlBundle(
@@ -533,7 +533,7 @@ def test_zero_products_and_inaccessible_pages():
 # ============================================================================
 
 def test_country_positive_and_negative_cases():
-    """Verify store.country normalizes unambiguous evidence to ISO-2 and avoids guessing."""
+    """Verify country_code normalizes unambiguous evidence to ISO-2 and avoids guessing."""
     # 1. JSON-LD PostalAddress ("United Kingdom" -> "GB")
     html_jsonld = """
     <html><head>
@@ -552,23 +552,23 @@ def test_country_positive_and_negative_cases():
     </head><body></body></html>
     """
     res_uk = extract_store_details(html_jsonld, source_url="https://thamesgoods.com/")
-    assert res_uk.get_record("store.country").status == EvidenceStatus.FOUND
-    assert res_uk.get("store.country") == "GB"
-    assert res_uk.get_record("store.country").method == EvidenceMethod.JSON_LD
+    assert res_uk.get_record("country_code").status == EvidenceStatus.FOUND
+    assert res_uk.get("country_code") == "GB"
+    assert res_uk.get_record("country_code").method == EvidenceMethod.JSON_LD
 
     # 2. Geo meta tag ("geo.region": "CA-ON" -> "CA")
     html_meta = '<html><head><meta name="geo.region" content="CA-ON"></head><body></body></html>'
     res_ca = extract_store_details(html_meta, source_url="https://maplecraft.com/")
-    assert res_ca.get_record("store.country").status == EvidenceStatus.FOUND
-    assert res_ca.get("store.country") == "CA"
-    assert res_ca.get_record("store.country").method == EvidenceMethod.META
+    assert res_ca.get_record("country_code").status == EvidenceStatus.FOUND
+    assert res_ca.get("country_code") == "CA"
+    assert res_ca.get_record("country_code").method == EvidenceMethod.META
 
     # 3. Unambiguous ccTLD (.de -> DE)
     html_plain = "<html><head><title>Berlin Atelier</title></head><body></body></html>"
     res_de = extract_store_details(html_plain, source_url="https://berlin-atelier.de/")
-    assert res_de.get_record("store.country").status == EvidenceStatus.FOUND
-    assert res_de.get("store.country") == "DE"
-    assert res_de.get_record("store.country").method == EvidenceMethod.URL
+    assert res_de.get_record("country_code").status == EvidenceStatus.FOUND
+    assert res_de.get("country_code") == "DE"
+    assert res_de.get_record("country_code").method == EvidenceMethod.URL
 
     # 4. Negative cases: .com + lang="en-US" + adjective "Indian spices" -> NOT_OBSERVED
     html_neg = """
@@ -578,12 +578,12 @@ def test_country_positive_and_negative_cases():
     </html>
     """
     res_neg = extract_store_details(html_neg, source_url="https://globalspices.com/")
-    assert res_neg.get_record("store.country").status == EvidenceStatus.NOT_OBSERVED
-    assert res_neg.get("store.country") is None
+    assert res_neg.get_record("country_code").status == EvidenceStatus.NOT_OBSERVED
+    assert res_neg.get("country_code") is None
 
     # 5. Negative case: generic .co TLD must NOT be guessed as Colombia
     res_co = extract_store_details(html_plain, source_url="https://moderncraft.co/")
-    assert res_co.get_record("store.country").status == EvidenceStatus.NOT_OBSERVED
+    assert res_co.get_record("country_code").status == EvidenceStatus.NOT_OBSERVED
 
     # 6. Conflicting countries in JSON-LD -> UNVERIFIED
     html_conflict = """
@@ -597,8 +597,8 @@ def test_country_positive_and_negative_cases():
     </head></html>
     """
     res_conf = extract_store_details(html_conflict, source_url="https://dualstore.com/")
-    assert res_conf.get_record("store.country").status == EvidenceStatus.UNVERIFIED
-    assert res_conf.get("store.country") is None
+    assert res_conf.get_record("country_code").status == EvidenceStatus.UNVERIFIED
+    assert res_conf.get("country_code") is None
 
 
 # ============================================================================
@@ -606,7 +606,7 @@ def test_country_positive_and_negative_cases():
 # ============================================================================
 
 def test_category_positive_and_negative_cases():
-    """Verify store.category uses structured evidence only and never guesses from store name."""
+    """Verify category uses structured evidence only and never guesses from store name."""
     # 1. JSON-LD specialized subtype (ClothingStore -> fashion)
     html_subtype = """
     <html><head>
@@ -616,16 +616,16 @@ def test_category_positive_and_negative_cases():
     </head></html>
     """
     res_fashion = extract_store_details(html_subtype, source_url="https://nordicloom.com/")
-    assert res_fashion.get_record("store.category").status == EvidenceStatus.FOUND
-    assert res_fashion.get("store.category") == "fashion"
-    assert res_fashion.get_record("store.category").method == EvidenceMethod.JSON_LD
+    assert res_fashion.get_record("category").status == EvidenceStatus.FOUND
+    assert res_fashion.get("category") == "fashion"
+    assert res_fashion.get_record("category").method == EvidenceMethod.JSON_LD
 
     # 2. Meta category tag
     html_meta_cat = '<html><head><meta name="category" content="Skincare & Cosmetics"></head></html>'
     res_meta = extract_store_details(html_meta_cat, source_url="https://glowlab.com/")
-    assert res_meta.get_record("store.category").status == EvidenceStatus.FOUND
-    assert res_meta.get("store.category") == "skincare & cosmetics"
-    assert res_meta.get_record("store.category").method == EvidenceMethod.META
+    assert res_meta.get_record("category").status == EvidenceStatus.FOUND
+    assert res_meta.get("category") == "skincare & cosmetics"
+    assert res_meta.get_record("category").method == EvidenceMethod.META
 
     # 3. JSON-LD Product.category consensus (top-level segment)
     html_prod_cat = """
@@ -641,8 +641,8 @@ def test_category_positive_and_negative_cases():
     </head></html>
     """
     res_pcat = extract_store_details(html_prod_cat, source_url="https://clayworks.com/")
-    assert res_pcat.get_record("store.category").status == EvidenceStatus.FOUND
-    assert res_pcat.get("store.category") == "home & garden"
+    assert res_pcat.get_record("category").status == EvidenceStatus.FOUND
+    assert res_pcat.get("category") == "home & garden"
 
     # 4. Negative: Never infer category from store name alone ("Celestial Gems", "Acme Shoe Outlet")
     html_name_only = """
@@ -655,8 +655,8 @@ def test_category_positive_and_negative_cases():
     </head><body><h1>Celestial Gems</h1></body></html>
     """
     res_neg = extract_store_details(html_name_only, source_url="https://celestialgems.com/")
-    assert res_neg.get_record("store.category").status == EvidenceStatus.NOT_OBSERVED
-    assert res_neg.get("store.category") is None
+    assert res_neg.get_record("category").status == EvidenceStatus.NOT_OBSERVED
+    assert res_neg.get("category") is None
 
 
 # ============================================================================
@@ -717,7 +717,7 @@ def test_mixed_extraction_method_and_provenance():
     assert res.statistics.price_currency == "USD"
     assert res.statistics.count_type == "sampled"
 
-    min_ev = res.get_evidence("catalog.price_min")
+    min_ev = res.get_evidence("price_min")
     assert min_ev is not None
     assert min_ev.status == EvidenceStatus.FOUND
     assert min_ev.observed_at == datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
@@ -725,11 +725,11 @@ def test_mixed_extraction_method_and_provenance():
 
 
 # ============================================================================
-# 10. Backward Compatibility Tests
+# 10. DB-Aligned Serialization Tests
 # ============================================================================
 
 def test_store_extraction_result_backward_compatibility():
-    """Verify StoreExtractionResult and to_dict() preserve all legacy keys alongside Day 11 keys."""
+    """Verify StoreExtractionResult and to_dict() emit DB-aligned keys alongside statistics metadata."""
     bundle = CrawlBundle(
         base_url="https://compat-store.co.uk",
         records=[
@@ -761,16 +761,15 @@ def test_store_extraction_result_backward_compatibility():
     assert isinstance(result, StoreExtractionResult)
     payload = result.to_dict()
 
-    # Legacy keys intact
+    # Core & DB-aligned keys
     assert payload["base_url"] == "https://compat-store.co.uk"
     assert payload["records_analyzed"] == 1
     assert payload["store_name"] == "Compat Books"
-    assert payload["product_count"] == 1
+    assert payload["product_count_estimate"] is None
     assert "total_evidence_records" in payload
 
-    # Day 11 keys populated
-    assert payload["store_country"] == "GB"
-    assert payload["store_category"] == "books"
+    assert payload["country_code"] == "GB"
+    assert payload["category"] == "books"
     assert payload["product_sample_size"] == 1
     assert payload["priced_sample_size"] == 1
     assert payload["product_count_type"] == "sampled"
@@ -819,8 +818,8 @@ def test_conflicting_collection_totals_downgrade_to_unverified():
     )
     assert stats.count_type == "sampled"
     assert stats.authoritative_product_count is None
-    assert stats.get_record("catalog.product_count").status == EvidenceStatus.UNVERIFIED
-    assert stats.get_record("catalog.product_count").value is None
+    assert stats.get_record("product_count_estimate").status == EvidenceStatus.UNVERIFIED
+    assert stats.get_record("product_count_estimate").value is None
 
 
 def test_minicart_and_stock_messages_never_become_authoritative_total():
@@ -854,7 +853,7 @@ def test_minicart_and_stock_messages_never_become_authoritative_total():
     )
     assert stats.count_type == "sampled"
     assert stats.authoritative_product_count is None
-    assert stats.get_record("catalog.product_count").status == EvidenceStatus.UNVERIFIED
+    assert stats.get_record("product_count_estimate").status == EvidenceStatus.UNVERIFIED
 
 
 def test_mixed_verified_and_missing_currency_products_do_not_report_found_range():
@@ -866,13 +865,13 @@ def test_mixed_verified_and_missing_currency_products_do_not_report_found_range(
     stats = extract_product_statistics(products, base_url="https://shop.example.com")
     assert stats.priced_sample_size == 2
     assert stats.price_currency is None
-    assert stats.get_record("catalog.price_currency").status == EvidenceStatus.UNVERIFIED
+    assert stats.get_record("price_currency").status == EvidenceStatus.UNVERIFIED
     assert stats.price_min is None
     assert stats.price_max is None
-    assert stats.get_record("catalog.price_min").status == EvidenceStatus.UNVERIFIED
-    assert stats.get_record("catalog.price_min").value is None
-    assert stats.get_record("catalog.price_max").status == EvidenceStatus.UNVERIFIED
-    assert stats.get_record("catalog.price_max").value is None
+    assert stats.get_record("price_min").status == EvidenceStatus.UNVERIFIED
+    assert stats.get_record("price_min").value is None
+    assert stats.get_record("price_max").status == EvidenceStatus.UNVERIFIED
+    assert stats.get_record("price_max").value is None
 
 
 def test_country_iso2_expansion_brand_isolation_and_cctld_confidence():
@@ -885,10 +884,10 @@ def test_country_iso2_expansion_brand_isolation_and_cctld_confidence():
         </script></head><body></body></html>
         """
         details = extract_store_details(html, source_url="https://global.example.com/contact")
-        assert details.get("store.country") == iso_code
-        assert details.get_record("store.country").status == EvidenceStatus.FOUND
+        assert details.get("country_code") == iso_code
+        assert details.get_record("country_code").status == EvidenceStatus.FOUND
 
-    # 2. Product.brand.address.addressCountry must NOT leak into store.country
+    # 2. Product.brand.address.addressCountry must NOT leak into country_code
     brand_only_html = """
     <html><head><script type="application/ld+json">
     {
@@ -904,26 +903,26 @@ def test_country_iso2_expansion_brand_isolation_and_cctld_confidence():
     </script></head><body></body></html>
     """
     brand_only_details = extract_store_details(brand_only_html, source_url="https://shop.example.com/products/bag")
-    assert brand_only_details.get("store.country") is None
-    assert brand_only_details.get_record("store.country").status == EvidenceStatus.NOT_OBSERVED
+    assert brand_only_details.get("country_code") is None
+    assert brand_only_details.get_record("country_code").status == EvidenceStatus.NOT_OBSERVED
 
     # 3. Ambiguous domain-hack ccTLD (.it) without corroboration -> UNVERIFIED
     ambig_details = extract_store_details("<html><body><h1>Grab It Deals</h1></body></html>", source_url="https://grab.it/")
-    assert ambig_details.get("store.country") is None
-    assert ambig_details.get_record("store.country").status == EvidenceStatus.UNVERIFIED
+    assert ambig_details.get("country_code") is None
+    assert ambig_details.get_record("country_code").status == EvidenceStatus.UNVERIFIED
 
     # 4. DOM address (0.85) has higher confidence than unconflicting high-signal ccTLD (0.70)
     cctld_details = extract_store_details("<html><body><h1>UK Shop</h1></body></html>", source_url="https://shop.example.co.uk/")
-    assert cctld_details.get("store.country") == "GB"
-    assert cctld_details.get_record("store.country").confidence == pytest.approx(0.70)
+    assert cctld_details.get("country_code") == "GB"
+    assert cctld_details.get_record("country_code").confidence == pytest.approx(0.70)
 
     dom_addr_details = extract_store_details(
         "<html><body><address>10 Downing St, London, United Kingdom</address></body></html>",
         source_url="https://shop.example.co.uk/contact",
     )
-    assert dom_addr_details.get("store.country") == "GB"
-    assert dom_addr_details.get_record("store.country").confidence == pytest.approx(0.85)
-    assert dom_addr_details.get_record("store.country").confidence > cctld_details.get_record("store.country").confidence
+    assert dom_addr_details.get("country_code") == "GB"
+    assert dom_addr_details.get_record("country_code").confidence == pytest.approx(0.85)
+    assert dom_addr_details.get_record("country_code").confidence > cctld_details.get_record("country_code").confidence
 
 
 def test_subcollection_without_manifest_or_with_budget_skipped_collections_is_sampled():
@@ -978,7 +977,7 @@ def test_same_page_cctld_vs_jsonld_country_conflict_is_unverified():
     </script></head><body></body></html>
     """
     details = extract_store_details(conflict_html, source_url="https://merchant.co.uk/contact")
-    rec = details.get_record("store.country")
+    rec = details.get_record("country_code")
     assert rec.value is None
     assert rec.status == EvidenceStatus.UNVERIFIED
 
@@ -1040,16 +1039,16 @@ def test_partial_accessibility_preserves_accessible_products_basics_and_provenan
     )
     result = extract_store_data(bundle)
     assert result.records_analyzed == 2
-    assert result.store.get("store.country") == "CA"
-    assert result.store.get("store.category") == "outdoor gear"
-    assert result.store.get_record("store.country").source_url == accessible_collection.source_url
+    assert result.store.get("country_code") == "CA"
+    assert result.store.get("category") == "outdoor gear"
+    assert result.store.get_record("country_code").source_url == accessible_collection.source_url
     assert result.statistics.sample_size == 1
     assert result.statistics.priced_sample_size == 1
     assert result.statistics.price_currency == "CAD"
     assert result.statistics.price_min == 32.0
     assert result.statistics.price_max == 32.0
-    assert result.statistics.get_record("catalog.price_min").source_url == accessible_collection.source_url
-    assert result.statistics.get_record("catalog.price_min").observed_at == datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
+    assert result.statistics.get_record("price_min").source_url == accessible_collection.source_url
+    assert result.statistics.get_record("price_min").observed_at == datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
 
 
 def test_zero_price_placeholder_excluded_while_verified_free_product_included():
@@ -1128,7 +1127,7 @@ def test_subcollection_not_invalidated_by_unrelated_discovered_or_budget_skipped
     )
     assert stats.count_type == "authoritative"
     assert stats.authoritative_product_count == 24
-    assert stats.get_record("catalog.product_count").status == EvidenceStatus.FOUND
+    assert stats.get_record("product_count_estimate").status == EvidenceStatus.FOUND
 
 
 def test_omitted_or_skipped_collection_url_keeps_count_sampled():
@@ -1203,8 +1202,8 @@ def test_cross_page_found_and_unverified_country_conflict_stays_unverified():
         """,
     )
     res_cctld_conflict = StoreExtractor().extract_from_crawl_records([home_uk, contact_conflict])
-    assert res_cctld_conflict.get("store.country") is None
-    assert res_cctld_conflict.get_record("store.country").status == EvidenceStatus.UNVERIFIED
+    assert res_cctld_conflict.get("country_code") is None
+    assert res_cctld_conflict.get_record("country_code").status == EvidenceStatus.UNVERIFIED
 
     # Case B: Explicit JSON-LD FOUND ("US") on /about + explicit conflicting JSON-LD on /contact
     about_us = CrawlRecord(
@@ -1233,8 +1232,8 @@ def test_cross_page_found_and_unverified_country_conflict_stays_unverified():
         """,
     )
     res_explicit_conflict = StoreExtractor().extract_from_crawl_records([about_us, contact_multi])
-    assert res_explicit_conflict.get("store.country") is None
-    assert res_explicit_conflict.get_record("store.country").status == EvidenceStatus.UNVERIFIED
+    assert res_explicit_conflict.get("country_code") is None
+    assert res_explicit_conflict.get_record("country_code").status == EvidenceStatus.UNVERIFIED
 
     # Case C: Ambiguous .it homepage (UNVERIFIED URL) IS reliably resolved by explicit JSON-LD on /contact
     grab_it_home = CrawlRecord(
@@ -1256,8 +1255,8 @@ def test_cross_page_found_and_unverified_country_conflict_stays_unverified():
         """,
     )
     res_resolved = StoreExtractor().extract_from_crawl_records([grab_it_home, grab_it_contact])
-    assert res_resolved.get("store.country") == "US"
-    assert res_resolved.get_record("store.country").status == EvidenceStatus.FOUND
+    assert res_resolved.get("country_code") == "US"
+    assert res_resolved.get_record("country_code").status == EvidenceStatus.FOUND
 
 
 def test_conflicting_country_meta_tags_on_same_page_remain_unverified():
@@ -1269,7 +1268,7 @@ def test_conflicting_country_meta_tags_on_same_page_remain_unverified():
     </head><body></body></html>
     """
     res = extract_store_details(html_conflict, source_url="https://dualshop.co.uk/")
-    rec = res.get_record("store.country")
+    rec = res.get_record("country_code")
     assert rec.value is None
     assert rec.status == EvidenceStatus.UNVERIFIED
     assert rec.method == EvidenceMethod.META
@@ -1309,7 +1308,7 @@ def test_inaccessible_collection_record_withholds_authoritative_count_without_ma
     )
     assert stats_no_manifest.count_type == "sampled"
     assert stats_no_manifest.authoritative_product_count is None
-    assert stats_no_manifest.get_record("catalog.product_count").status == EvidenceStatus.UNVERIFIED
+    assert stats_no_manifest.get_record("product_count_estimate").status == EvidenceStatus.UNVERIFIED
 
     # With manifest whose failed_urls is empty
     clean_manifest = CrawlManifest(
@@ -1327,4 +1326,4 @@ def test_inaccessible_collection_record_withholds_authoritative_count_without_ma
     )
     assert stats_empty_failed.count_type == "sampled"
     assert stats_empty_failed.authoritative_product_count is None
-    assert stats_empty_failed.get_record("catalog.product_count").status == EvidenceStatus.UNVERIFIED
+    assert stats_empty_failed.get_record("product_count_estimate").status == EvidenceStatus.UNVERIFIED

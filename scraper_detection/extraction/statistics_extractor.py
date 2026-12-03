@@ -29,11 +29,10 @@ from scraper_detection.schemas.evidence import (
 )
 
 SUPPORTED_STATISTICS_FIELDS: tuple[str, ...] = (
-    "catalog.product_count",
-    "catalog.sample_size",
-    "catalog.price_min",
-    "catalog.price_max",
-    "catalog.price_currency",
+    "product_count_estimate",
+    "price_min",
+    "price_max",
+    "price_currency",
 )
 
 # Pagination and catalog-total patterns that explicitly report a total product/result count.
@@ -341,8 +340,8 @@ class ProductStatisticsExtractor:
         # 5. Build canonical EvidenceRecords
         stats_source_url = price_urls[0] if price_urls else fallback_url
         ev_records: dict[str, EvidenceRecord] = {
-            "catalog.product_count": EvidenceRecord(
-                field="catalog.product_count",
+            "product_count_estimate": EvidenceRecord(
+                field="product_count_estimate",
                 value=authoritative_product_count,
                 status=count_status,
                 source_url=count_source_url or fallback_url,
@@ -350,17 +349,8 @@ class ProductStatisticsExtractor:
                 method=count_method,
                 confidence=count_conf,
             ),
-            "catalog.sample_size": EvidenceRecord(
-                field="catalog.sample_size",
-                value=sample_size if (record_list or product_list) else None,
-                status=EvidenceStatus.FOUND if (record_list or product_list) else EvidenceStatus.NOT_OBSERVED,
-                source_url=count_source_url or fallback_url,
-                observed_at=effective_time,
-                method=agg_evidence_method,
-                confidence=1.0 if (record_list or product_list) else 1.0,
-            ),
-            "catalog.price_min": EvidenceRecord(
-                field="catalog.price_min",
+            "price_min": EvidenceRecord(
+                field="price_min",
                 value=price_min if range_status == EvidenceStatus.FOUND else None,
                 status=range_status,
                 source_url=stats_source_url,
@@ -368,8 +358,8 @@ class ProductStatisticsExtractor:
                 method=agg_evidence_method,
                 confidence=self._range_confidence(extraction_method, range_status),
             ),
-            "catalog.price_max": EvidenceRecord(
-                field="catalog.price_max",
+            "price_max": EvidenceRecord(
+                field="price_max",
                 value=price_max if range_status == EvidenceStatus.FOUND else None,
                 status=range_status,
                 source_url=stats_source_url,
@@ -377,8 +367,8 @@ class ProductStatisticsExtractor:
                 method=agg_evidence_method,
                 confidence=self._range_confidence(extraction_method, range_status),
             ),
-            "catalog.price_currency": EvidenceRecord(
-                field="catalog.price_currency",
+            "price_currency": EvidenceRecord(
+                field="price_currency",
                 value=price_currency if currency_status == EvidenceStatus.FOUND else None,
                 status=currency_status,
                 source_url=stats_source_url,

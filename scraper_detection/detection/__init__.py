@@ -8,6 +8,16 @@ from scraper_detection.detection.marketing_detector import (
     MarketingFingerprintRule,
     detect_marketing_platforms,
 )
+from scraper_detection.detection.normalization import (
+    CANONICAL_TECHNOLOGY_ALIASES,
+    NormalizedTechnology,
+    NormalizedTechnologyProfile,
+    RawTechnologyCandidate,
+    TechnologyObservation,
+    build_normalized_technology_profile,
+    deduplicate_observations,
+    normalize_technology_name,
+)
 from scraper_detection.detection.platform_detector import (
     FingerprintIndicator,
     PLATFORM_MAGENTO,
@@ -78,5 +88,13 @@ __all__ = [
     "REVIEW_STAMPED",
     "REVIEW_JUDGEME",
     "ALL_REVIEW_PLATFORMS",
+    "CANONICAL_TECHNOLOGY_ALIASES",
+    "TechnologyObservation",
+    "NormalizedTechnology",
+    "NormalizedTechnologyProfile",
+    "RawTechnologyCandidate",
+    "normalize_technology_name",
+    "deduplicate_observations",
+    "build_normalized_technology_profile",
 ]
 

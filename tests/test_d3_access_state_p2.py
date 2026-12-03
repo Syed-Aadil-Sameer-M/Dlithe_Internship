@@ -140,7 +140,7 @@ def test_all_unavailable_bundle_aggregation():
     pipeline_res = extract_store_data(bundle)
     assert pipeline_res.platform.evidence.status == EvidenceStatus.UNAVAILABLE
     assert pipeline_res.store.records["store.name"].status == EvidenceStatus.UNAVAILABLE
-    assert pipeline_res.contact_social.records["contact.email"].status == EvidenceStatus.UNAVAILABLE
+    assert pipeline_res.contact_social.records["contact_email"].status == EvidenceStatus.UNAVAILABLE
     assert len(pipeline_res.products) == 0
 
 
@@ -196,7 +196,7 @@ def test_all_error_bundle_aggregation():
     pipeline_res = extract_store_data(bundle)
     assert pipeline_res.platform.evidence.status == EvidenceStatus.ERROR
     assert pipeline_res.store.records["store.name"].status == EvidenceStatus.ERROR
-    assert pipeline_res.contact_social.records["contact.email"].status == EvidenceStatus.ERROR
+    assert pipeline_res.contact_social.records["contact_email"].status == EvidenceStatus.ERROR
     assert len(pipeline_res.products) == 0
 
 
@@ -252,7 +252,7 @@ def test_mixed_blocked_and_unavailable_aggregates_to_blocked():
     pipeline_res = extract_store_data(bundle)
     assert pipeline_res.platform.evidence.status == EvidenceStatus.BLOCKED
     assert pipeline_res.store.records["store.name"].status == EvidenceStatus.BLOCKED
-    assert pipeline_res.contact_social.records["contact.email"].status == EvidenceStatus.BLOCKED
+    assert pipeline_res.contact_social.records["contact_email"].status == EvidenceStatus.BLOCKED
 
 
 # ============================================================================
@@ -289,7 +289,7 @@ def test_mixed_blocked_and_error_aggregates_to_blocked():
     assert se.extract_from_crawl_records(records)["store.name"].status == EvidenceStatus.BLOCKED
 
     ce = ContactSocialExtractor()
-    assert ce.extract_from_crawl_records(records)["contact.email"].status == EvidenceStatus.BLOCKED
+    assert ce.extract_from_crawl_records(records)["contact_email"].status == EvidenceStatus.BLOCKED
 
 
 # ============================================================================
@@ -325,7 +325,7 @@ def test_mixed_unavailable_and_error_aggregates_to_unavailable():
     assert se.extract_from_crawl_records(records)["store.name"].status == EvidenceStatus.UNAVAILABLE
 
     ce = ContactSocialExtractor()
-    assert ce.extract_from_crawl_records(records)["contact.email"].status == EvidenceStatus.UNAVAILABLE
+    assert ce.extract_from_crawl_records(records)["contact_email"].status == EvidenceStatus.UNAVAILABLE
 
 
 # ============================================================================
@@ -400,9 +400,10 @@ def test_accessible_record_preserved_in_mixed_bundle():
     # Contact extraction should succeed for email and instagram from accessible page
     ce = ContactSocialExtractor()
     cs_res = ce.extract_from_crawl_records(records)
-    assert cs_res.get_record("contact.email").status == EvidenceStatus.FOUND
-    assert cs_res.get("contact.email") == "hello@artisancrafts.com"
-    assert cs_res.get_record("social.instagram").status == EvidenceStatus.FOUND
+    assert cs_res.get_record("contact_email").status == EvidenceStatus.FOUND
+    assert cs_res.get("contact_email") == "hello@artisancrafts.com"
+    assert cs_res.get_social_record("instagram").status == EvidenceStatus.FOUND
+    assert cs_res.get_social_link("instagram") is not None
 
     # Full pipeline verifies comprehensive preservation
     bundle = CrawlBundle(base_url="https://artisan-crafts.com", records=records)
@@ -410,4 +411,5 @@ def test_accessible_record_preserved_in_mixed_bundle():
     assert result.platform.evidence.status == EvidenceStatus.FOUND
     assert result.platform.platform == "Shopify"
     assert result.store.get("store.name") is not None
-    assert result.contact_social.get("contact.email") == "hello@artisancrafts.com"
+    assert result.contact_social.get("contact_email") == "hello@artisancrafts.com"
+    assert any(s.platform == "instagram" for s in result.social_links)

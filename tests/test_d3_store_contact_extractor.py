@@ -123,7 +123,7 @@ def test_normal_business_email():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://nordicnord.com")
-    rec = res.get_record("contact.email")
+    rec = res.get_record("contact_email")
     assert rec is not None
     assert rec.status == EvidenceStatus.FOUND
     assert rec.value == "care@nordicnord.com"
@@ -141,7 +141,7 @@ def test_mailto_email():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://urbanthreads.co")
-    rec = res.get_record("contact.email")
+    rec = res.get_record("contact_email")
     assert rec is not None
     assert rec.status == EvidenceStatus.FOUND
     assert rec.value == "support@urbanthreads.co"
@@ -159,7 +159,7 @@ def test_phone_tel_link():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://example.com")
-    rec = res.get_record("contact.phone")
+    rec = res.get_record("contact_phone")
     assert rec is not None
     assert rec.status == EvidenceStatus.FOUND
     assert rec.value == "+18005550199"
@@ -182,7 +182,7 @@ def test_noisy_invalid_email_text():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://artisancraft.shop")
-    rec = res.get_record("contact.email")
+    rec = res.get_record("contact_email")
     assert rec.status == EvidenceStatus.FOUND
     assert rec.value == "sales@artisancraft.shop"
     assert "user@example.com" not in rec.value
@@ -200,7 +200,7 @@ def test_multiple_phone_formats():
     for label, snippet, expected in formats:
         html = f"<html><body><div class='contact'>{snippet}</div></body></html>"
         res = extract_contact_and_social(html, source_url="https://example.com")
-        rec = res.get_record("contact.phone")
+        rec = res.get_record("contact_phone")
         assert rec is not None, f"Failed for {label}"
         assert rec.status == EvidenceStatus.FOUND, f"Not found for {label}"
         assert rec.value == expected, f"Value mismatch for {label}"
@@ -217,7 +217,7 @@ def test_phone_noise_filtering_excludes_currency_symbols():
     for sym in ("$", "₹", "€", "£", "¥", "%"):
         html = f'<html><body><a href="tel:{sym}123456789">Call Support</a></body></html>'
         res = extract_contact_and_social(html, source_url="https://example.com")
-        rec = res.get_record("contact.phone")
+        rec = res.get_record("contact_phone")
         assert rec is not None
         assert rec.status == EvidenceStatus.NOT_OBSERVED, f"Should not extract phone from tel:{sym}..."
         assert rec.value is None
@@ -237,10 +237,12 @@ def test_social_instagram():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://acme.com")
-    rec = res.get_record("social.instagram")
-    assert rec is not None
-    assert rec.status == EvidenceStatus.FOUND
-    assert rec.value == "https://www.instagram.com/acme_atelier/"
+    link = res.get_social_link("instagram")
+    assert link is not None
+    assert link.platform == "instagram"
+    assert link.url == "https://www.instagram.com/acme_atelier/"
+    assert link.follower_count is None
+    assert link.source_url == "https://acme.com"
 
 
 def test_social_facebook():
@@ -255,10 +257,10 @@ def test_social_facebook():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://acme.com")
-    rec = res.get_record("social.facebook")
-    assert rec is not None
-    assert rec.status == EvidenceStatus.FOUND
-    assert rec.value == "https://www.facebook.com/acmebrand/"
+    link = res.get_social_link("facebook")
+    assert link is not None
+    assert link.platform == "facebook"
+    assert link.url == "https://www.facebook.com/acmebrand/"
 
 
 def test_social_youtube():
@@ -273,10 +275,10 @@ def test_social_youtube():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://acme.com")
-    rec = res.get_record("social.youtube")
-    assert rec is not None
-    assert rec.status == EvidenceStatus.FOUND
-    assert rec.value == "https://www.youtube.com/@acme_studios"
+    link = res.get_social_link("youtube")
+    assert link is not None
+    assert link.platform == "youtube"
+    assert link.url == "https://www.youtube.com/@acme_studios"
 
 
 def test_social_twitter():
@@ -291,10 +293,10 @@ def test_social_twitter():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://acme.com")
-    rec = res.get_record("social.twitter")
-    assert rec is not None
-    assert rec.status == EvidenceStatus.FOUND
-    assert rec.value == "https://x.com/acme_official"
+    link = res.get_social_link("twitter")
+    assert link is not None
+    assert link.platform == "twitter"
+    assert link.url == "https://x.com/acme_official"
 
 
 def test_social_linkedin():
@@ -309,10 +311,10 @@ def test_social_linkedin():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://acme.com")
-    rec = res.get_record("social.linkedin")
-    assert rec is not None
-    assert rec.status == EvidenceStatus.FOUND
-    assert rec.value == "https://www.linkedin.com/company/acme-enterprises"
+    link = res.get_social_link("linkedin")
+    assert link is not None
+    assert link.platform == "linkedin"
+    assert link.url == "https://www.linkedin.com/company/acme-enterprises"
 
 
 def test_relative_social_url():
@@ -325,9 +327,9 @@ def test_relative_social_url():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://acme.com")
-    rec = res.get_record("social.instagram")
-    assert rec.status == EvidenceStatus.FOUND
-    assert rec.value == "https://www.instagram.com/acmerelative/"
+    link = res.get_social_link("instagram")
+    assert link is not None
+    assert link.url == "https://www.instagram.com/acmerelative/"
 
 
 def test_duplicate_social_links():
@@ -341,9 +343,10 @@ def test_duplicate_social_links():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://acme.com")
-    rec = res.get_record("social.facebook")
-    assert rec.status == EvidenceStatus.FOUND
-    assert rec.value == "https://www.facebook.com/acmestore/"
+    link = res.get_social_link("facebook")
+    assert link is not None
+    assert link.url == "https://www.facebook.com/acmestore/"
+    assert len([s for s in res.social_links if s.platform == "facebook"]) == 1
 
 
 def test_missing_contact_information():
@@ -357,11 +360,15 @@ def test_missing_contact_information():
     """
     res = extract_contact_and_social(html, source_url="https://example.com")
 
-    email_rec = res.get_record("contact.email")
+    email_rec = res.get_record("contact_email")
     assert email_rec.status == EvidenceStatus.NOT_OBSERVED
     assert email_rec.value is None
 
-    phone_rec = res.get_record("contact.phone")
+    name_rec = res.get_record("contact_name")
+    assert name_rec.status == EvidenceStatus.NOT_OBSERVED
+    assert name_rec.value is None
+
+    phone_rec = res.get_record("contact_phone")
     assert phone_rec.status == EvidenceStatus.NOT_OBSERVED
     assert phone_rec.value is None
 
@@ -377,8 +384,9 @@ def test_page_with_no_social_links():
     </html>
     """
     res = extract_contact_and_social(html, source_url="https://example.com")
+    assert res.social_links == []
     for platform in ("instagram", "facebook", "youtube", "twitter", "linkedin"):
-        rec = res.get_record(f"social.{platform}")
+        rec = res.get_social_record(platform)
         assert rec.status == EvidenceStatus.NOT_OBSERVED
         assert rec.value is None
 
@@ -399,6 +407,7 @@ def test_blocked_inaccessible_crawl_record():
     for fld in res.records:
         assert res.records[fld].status == EvidenceStatus.BLOCKED
         assert res.records[fld].value is None
+    assert res.social_links == []
 
 
 def test_multiple_crawl_records_aggregation():
@@ -416,13 +425,14 @@ def test_multiple_crawl_records_aggregation():
         access_state="Accessible",
     )
 
-    # Record 2: Contact page with email and phone
+    # Record 2: Contact page with email, name, and phone
     rec2 = CrawlRecordInput(
         source_url="https://acme.com/pages/contact",
         page_type="contact",
         rendered_html="""
         <html><body>
             <div class="contact-details">
+                <p>Contact Person: Elena Vance</p>
                 <p>Email: support@acmecrafts.com</p>
                 <p>Phone: +1 800 555 0188</p>
             </div>
@@ -456,9 +466,13 @@ def test_multiple_crawl_records_aggregation():
     # Aggregate contact/social across records
     contact_ext = ContactSocialExtractor()
     contact_res = contact_ext.extract_from_crawl_records([rec1, rec2, rec3])
-    assert contact_res.get("contact.email") == "support@acmecrafts.com"
-    assert contact_res.get_record("contact.email").source_url == "https://acme.com/pages/contact"
-    assert contact_res.get("contact.phone") == "+1 800 555 0188"
-    assert contact_res.get_record("contact.phone").source_url == "https://acme.com/pages/contact"
-    assert contact_res.get("social.instagram") == "https://www.instagram.com/acmecrafts/"
-    assert contact_res.get_record("social.instagram").source_url == "https://acme.com"
+    assert contact_res.get("contact_email") == "support@acmecrafts.com"
+    assert contact_res.get_record("contact_email").source_url == "https://acme.com/pages/contact"
+    assert contact_res.get("contact_name") == "Elena Vance"
+    assert contact_res.get_record("contact_name").source_url == "https://acme.com/pages/contact"
+    assert contact_res.get("contact_phone") == "+1 800 555 0188"
+    assert contact_res.get_record("contact_phone").source_url == "https://acme.com/pages/contact"
+    ig_link = contact_res.get_social_link("instagram")
+    assert ig_link is not None
+    assert ig_link.url == "https://www.instagram.com/acmecrafts/"
+    assert ig_link.source_url == "https://acme.com"

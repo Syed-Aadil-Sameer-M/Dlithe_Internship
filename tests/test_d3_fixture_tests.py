@@ -211,37 +211,39 @@ def test_fixture_store_contact_and_social():
     contact_social = extract_contact_and_social(html, source_url=source_url)
 
     # Email & Phone
-    email_rec = contact_social.get_record("contact.email")
+    email_rec = contact_social.get_record("contact_email")
     assert email_rec.status == EvidenceStatus.FOUND
     assert email_rec.value == "care@komorebi.store"
     assert email_rec.source_url == source_url
 
-    phone_rec = contact_social.get_record("contact.phone")
+    phone_rec = contact_social.get_record("contact_phone")
     assert phone_rec.status == EvidenceStatus.FOUND
     assert phone_rec.value == "+18005550244"
     assert phone_rec.source_url == source_url
 
-    # Social Profiles
-    ig_rec = contact_social.get_record("social.instagram")
-    assert ig_rec.status == EvidenceStatus.FOUND
-    assert ig_rec.value == "https://www.instagram.com/komorebi_botanicals/"
-    assert ig_rec.source_url == source_url
+    # Social Profiles (DB-compatible SocialLinkRecord)
+    ig_link = contact_social.get_social_link("instagram")
+    assert ig_link is not None
+    assert ig_link.platform == "instagram"
+    assert ig_link.url == "https://www.instagram.com/komorebi_botanicals/"
+    assert ig_link.follower_count is None
+    assert ig_link.source_url == source_url
 
-    fb_rec = contact_social.get_record("social.facebook")
-    assert fb_rec.status == EvidenceStatus.FOUND
-    assert fb_rec.value == "https://www.facebook.com/komorebibotanicals/"
+    fb_link = contact_social.get_social_link("facebook")
+    assert fb_link is not None
+    assert fb_link.url == "https://www.facebook.com/komorebibotanicals/"
 
-    yt_rec = contact_social.get_record("social.youtube")
-    assert yt_rec.status == EvidenceStatus.FOUND
-    assert yt_rec.value == "https://www.youtube.com/@komorebi_plants"
+    yt_link = contact_social.get_social_link("youtube")
+    assert yt_link is not None
+    assert yt_link.url == "https://www.youtube.com/@komorebi_plants"
 
-    tw_rec = contact_social.get_record("social.twitter")
-    assert tw_rec.status == EvidenceStatus.FOUND
-    assert tw_rec.value == "https://x.com/komorebi_plants"
+    tw_link = contact_social.get_social_link("twitter")
+    assert tw_link is not None
+    assert tw_link.url == "https://x.com/komorebi_plants"
 
-    li_rec = contact_social.get_record("social.linkedin")
-    assert li_rec.status == EvidenceStatus.FOUND
-    assert li_rec.value == "https://www.linkedin.com/company/komorebi-botanicals"
+    li_link = contact_social.get_social_link("linkedin")
+    assert li_link is not None
+    assert li_link.url == "https://www.linkedin.com/company/komorebi-botanicals"
 
 
 def test_fixture_negative_signals_no_fabrication():
@@ -260,13 +262,14 @@ def test_fixture_negative_signals_no_fabrication():
 
     # Contact & Social: none
     cs_res = extract_contact_and_social(html, source_url=source_url)
-    assert cs_res.get("contact.email") is None
-    assert cs_res.get_record("contact.email").status == EvidenceStatus.NOT_OBSERVED
-    assert cs_res.get("contact.phone") is None
-    assert cs_res.get_record("contact.phone").status == EvidenceStatus.NOT_OBSERVED
+    assert cs_res.get("contact_email") is None
+    assert cs_res.get_record("contact_email").status == EvidenceStatus.NOT_OBSERVED
+    assert cs_res.get("contact_phone") is None
+    assert cs_res.get_record("contact_phone").status == EvidenceStatus.NOT_OBSERVED
+    assert cs_res.social_links == []
 
     for platform in ("instagram", "facebook", "youtube", "twitter", "linkedin"):
-        rec = cs_res.get_record(f"social.{platform}")
+        rec = cs_res.get_social_record(platform)
         assert rec.status == EvidenceStatus.NOT_OBSERVED
         assert rec.value is None
 

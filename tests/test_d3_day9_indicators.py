@@ -132,16 +132,19 @@ def test_smsbump_script_url_detection():
     # EvidenceRecord validation
     ev = res.evidence
     assert ev.status == EvidenceStatus.FOUND
-    assert ev.field == "technology.sms_platform"
+    assert ev.field == "detected_technologies"
     assert ev.value == SMS_SMSBUMP
     assert ev.confidence == 0.75  # Strong script confidence
     assert ev.source_url == "https://store.example.com"
     assert ev.method == EvidenceMethod.URL
 
-    # Granular record
-    smsbump_rec = res.records["technology.smsbump"]
-    assert smsbump_rec.status == EvidenceStatus.FOUND
-    assert smsbump_rec.value == SMS_SMSBUMP
+    # DB-compatible detected_technologies record
+    smsbump_tech = res.get_technology(SMS_SMSBUMP)
+    assert smsbump_tech is not None
+    assert smsbump_tech.category == "sms"
+    assert smsbump_tech.name == SMS_SMSBUMP
+    assert smsbump_tech.confidence == "medium"
+    assert smsbump_tech.source_url == "https://store.example.com"
 
     # Provenance and active usage qualifier
     assert res.active_usage_proved is False
@@ -173,10 +176,10 @@ def test_smsbump_dom_form_and_data_attr_detection():
 
     assert res.is_found
     assert res.is_platform_detected(SMS_SMSBUMP)
-    # Combined script + strong DOM yields 0.85 confidence
+    # Combined script + strong DOM yields 0.85 confidence -> high tier
     assert res.evidence.confidence == 0.85
     assert res.evidence.status == EvidenceStatus.FOUND
-    assert res.records["technology.smsbump"].status == EvidenceStatus.FOUND
+    assert res.get_technology(SMS_SMSBUMP).confidence == "high"
 
 
 # ============================================================================
@@ -212,9 +215,12 @@ def test_yotpo_script_and_widget_detection():
     assert ev.confidence == 0.85  # Combined script + widget
     assert res.active_usage_proved is False
 
-    yotpo_rec = res.records["technology.yotpo"]
-    assert yotpo_rec.status == EvidenceStatus.FOUND
-    assert yotpo_rec.value == REVIEW_YOTPO
+    yotpo_tech = res.get_technology(REVIEW_YOTPO)
+    assert yotpo_tech is not None
+    assert yotpo_tech.category == "review"
+    assert yotpo_tech.name == REVIEW_YOTPO
+    assert yotpo_tech.confidence == "high"
+    assert yotpo_tech.source_url == "https://store.example.com/product/1"
 
 
 def test_okendo_script_and_widget_detection():
@@ -237,10 +243,10 @@ def test_okendo_script_and_widget_detection():
     assert res.is_platform_detected(REVIEW_OKENDO)
     assert REVIEW_OKENDO in res.detected_platforms
 
-    okendo_rec = res.records["technology.okendo"]
-    assert okendo_rec.status == EvidenceStatus.FOUND
-    assert okendo_rec.value == REVIEW_OKENDO
-    assert okendo_rec.confidence == 0.85
+    okendo_tech = res.get_technology(REVIEW_OKENDO)
+    assert okendo_tech is not None
+    assert okendo_tech.category == "review"
+    assert okendo_tech.confidence == "high"
 
 
 def test_stamped_script_and_widget_detection():
@@ -263,10 +269,10 @@ def test_stamped_script_and_widget_detection():
     assert res.is_platform_detected(REVIEW_STAMPED)
     assert REVIEW_STAMPED in res.detected_platforms
 
-    stamped_rec = res.records["technology.stamped"]
-    assert stamped_rec.status == EvidenceStatus.FOUND
-    assert stamped_rec.value == REVIEW_STAMPED
-    assert stamped_rec.confidence == 0.85
+    stamped_tech = res.get_technology(REVIEW_STAMPED)
+    assert stamped_tech is not None
+    assert stamped_tech.category == "review"
+    assert stamped_tech.confidence == "high"
 
 
 def test_judgeme_script_and_widget_detection():
@@ -289,10 +295,10 @@ def test_judgeme_script_and_widget_detection():
     assert res.is_platform_detected(REVIEW_JUDGEME)
     assert REVIEW_JUDGEME in res.detected_platforms
 
-    judgeme_rec = res.records["technology.judgeme"]
-    assert judgeme_rec.status == EvidenceStatus.FOUND
-    assert judgeme_rec.value == REVIEW_JUDGEME
-    assert judgeme_rec.confidence == 0.85
+    judgeme_tech = res.get_technology(REVIEW_JUDGEME)
+    assert judgeme_tech is not None
+    assert judgeme_tech.category == "review"
+    assert judgeme_tech.confidence == "high"
 
 
 # ============================================================================
@@ -329,7 +335,7 @@ def test_arbitrary_body_text_containing_names_is_not_detected():
     )
     assert not sms_res.is_found
     assert sms_res.evidence.status == EvidenceStatus.NOT_OBSERVED
-    assert sms_res.records["technology.smsbump"].status == EvidenceStatus.NOT_OBSERVED
+    assert sms_res.detected_technologies == []
 
     review_res = review_detector.detect_from_html(
         html=tricky_html,
@@ -338,9 +344,7 @@ def test_arbitrary_body_text_containing_names_is_not_detected():
     )
     assert not review_res.is_found
     assert review_res.evidence.status == EvidenceStatus.NOT_OBSERVED
-    for p in ALL_REVIEW_PLATFORMS:
-        key = f"technology.{p.lower().replace('.', '')}"
-        assert review_res.records[key].status == EvidenceStatus.NOT_OBSERVED
+    assert review_res.detected_technologies == []
 
 
 def test_unrelated_scripts_and_generic_markup_not_detected():
@@ -399,7 +403,7 @@ def test_smsbump_weak_marker_yields_unverified():
     assert SMS_SMSBUMP in res.unverified_platforms
     assert res.evidence.status == EvidenceStatus.UNVERIFIED
     assert res.evidence.confidence < 0.70
-    assert res.records["technology.smsbump"].status == EvidenceStatus.UNVERIFIED
+    assert res.detected_technologies == []
 
 
 def test_review_app_weak_marker_yields_unverified():
@@ -420,8 +424,7 @@ def test_review_app_weak_marker_yields_unverified():
     assert REVIEW_STAMPED in res.unverified_platforms
     assert res.evidence.status == EvidenceStatus.UNVERIFIED
     assert res.evidence.confidence < 0.70
-    assert res.records["technology.yotpo"].status == EvidenceStatus.UNVERIFIED
-    assert res.records["technology.stamped"].status == EvidenceStatus.UNVERIFIED
+    assert res.detected_technologies == []
 
 
 # ============================================================================
@@ -451,11 +454,11 @@ def test_detectors_preserve_non_accessible_states():
     # Single-record preservation
     sms_res = sms_detector.detect_from_crawl_record(blocked_rec)
     assert sms_res.evidence.status == EvidenceStatus.BLOCKED
-    assert sms_res.records["technology.smsbump"].status == EvidenceStatus.BLOCKED
+    assert sms_res.detected_technologies == []
 
     review_res = review_detector.detect_from_crawl_record(unavailable_rec)
     assert review_res.evidence.status == EvidenceStatus.UNAVAILABLE
-    assert review_res.records["technology.yotpo"].status == EvidenceStatus.UNAVAILABLE
+    assert review_res.detected_technologies == []
 
     # Aggregated priority: Blocked > Unavailable
     bundle_res_sms = sms_detector.detect_from_crawl_records([unavailable_rec, blocked_rec])
@@ -551,25 +554,26 @@ def test_pipeline_integration_with_sms_and_reviews():
     assert result.reviews.is_platform_detected(REVIEW_JUDGEME)
     assert REVIEW_JUDGEME in result.reviews.detected_platforms
 
-    # 4. Check evidence_records collection
-    sms_ev = result.get_evidence("technology.sms_platform")
-    assert sms_ev is not None
-    assert sms_ev.status == EvidenceStatus.FOUND
-    assert sms_ev.value == SMS_SMSBUMP
+    # 4. Check DB-compatible detected_technologies collection (no fake technology.* field keys)
+    assert result.get_evidence("technology.sms_platform") is None
+    assert result.get_evidence("technology.review_app") is None
+    assert result.get_evidence("technology.judgeme") is None
 
-    review_ev = result.get_evidence("technology.review_app")
-    assert review_ev is not None
-    assert review_ev.status == EvidenceStatus.FOUND
-    assert review_ev.value == REVIEW_JUDGEME
+    sms_tech = next((t for t in result.detected_technologies if t.name == SMS_SMSBUMP), None)
+    assert sms_tech is not None
+    assert sms_tech.category == "sms"
+    assert sms_tech.confidence == "medium"
 
-    judgeme_rec = result.get_evidence("technology.judgeme")
-    assert judgeme_rec is not None
-    assert judgeme_rec.status == EvidenceStatus.FOUND
+    judgeme_tech = next((t for t in result.detected_technologies if t.name == REVIEW_JUDGEME), None)
+    assert judgeme_tech is not None
+    assert judgeme_tech.category == "review"
+    assert judgeme_tech.confidence == "high"
 
     # 5. Serialization dictionary verification
     data_dict = result.to_dict()
-    assert data_dict["detected_marketing_platforms"] == ["Klaviyo"]
-    assert data_dict["detected_sms_platforms"] == [SMS_SMSBUMP]
-    assert data_dict["sms_confidence"] == 0.75
-    assert data_dict["detected_review_apps"] == [REVIEW_JUDGEME]
-    assert data_dict["reviews_confidence"] == 0.85
+    assert "detected_technologies" in data_dict
+    assert any(t["category"] == "marketing" and t["name"] == "Klaviyo" for t in data_dict["detected_technologies"])
+    assert any(t["category"] == "sms" and t["name"] == SMS_SMSBUMP for t in data_dict["detected_technologies"])
+    assert any(t["category"] == "review" and t["name"] == REVIEW_JUDGEME for t in data_dict["detected_technologies"])
+    assert "detected_sms_platforms" not in data_dict
+    assert "detected_review_apps" not in data_dict

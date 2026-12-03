@@ -23,6 +23,12 @@ from scraper_detection.detection.marketing_detector import (
     MarketingDetectionResult,
     MarketingDetector,
 )
+from scraper_detection.detection.normalization import (
+    NormalizedTechnologyProfile,
+    RawTechnologyCandidate,
+    TechnologyObservation,
+    build_normalized_technology_profile,
+)
 from scraper_detection.detection.platform_detector import (
     PlatformDetectionResult,
     PlatformDetector,
@@ -59,9 +65,12 @@ from scraper_detection.extraction.store_extractor import (
     StoreExtractor,
 )
 from scraper_detection.schemas.evidence import (
+    DetectedTechnologyRecord,
     EvidenceMethod,
     EvidenceRecord,
     EvidenceStatus,
+    SocialLinkRecord,
+    status_to_db_value,
 )
 
 
@@ -85,6 +94,9 @@ class StoreExtractionResult:
     observations: ExtractedObservations | None = None
     statistics: ProductStatistics | None = None
     evidence_records: list[EvidenceRecord] = field(default_factory=list)
+    detected_technologies: list[DetectedTechnologyRecord] = field(default_factory=list)
+    social_links: list[SocialLinkRecord] = field(default_factory=list)
+    technology_profile: NormalizedTechnologyProfile | None = None
 
     def get_evidence(self, field_name: str) -> EvidenceRecord | None:
         """Retrieve the primary EvidenceRecord for a specific field name."""
@@ -94,15 +106,15 @@ class StoreExtractionResult:
         return None
 
     def get_evidence_list(self, field_prefix: str) -> list[EvidenceRecord]:
-        """Retrieve all EvidenceRecords matching a prefix (e.g. 'product.', 'social.')."""
+        """Retrieve all EvidenceRecords matching a prefix."""
         return [r for r in self.evidence_records if r.field.startswith(field_prefix)]
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize extraction results to a JSON-safe dictionary."""
+        """Serialize extraction results to a JSON-safe, DB-schema-aligned dictionary."""
         return {
             "base_url": self.base_url,
             "records_analyzed": self.records_analyzed,
-            "detected_platform": self.platform.platform,
+            "platform": self.platform.platform,
             "platform_confidence": (
                 self.platform.evidence.confidence if self.platform.evidence else 0.0
             ),
@@ -116,76 +128,54 @@ class StoreExtractionResult:
                 if "store.about_text" in self.store.records
                 else None
             ),
-            "store_country": (
-                self.store.records["store.country"].value
-                if "store.country" in self.store.records
+            "country_code": (
+                self.store.records["country_code"].value
+                if "country_code" in self.store.records
                 else None
             ),
-            "store_category": (
-                self.store.records["store.category"].value
-                if "store.category" in self.store.records
+            "category": (
+                self.store.records["category"].value
+                if "category" in self.store.records
                 else None
             ),
             "contact_email": (
-                self.contact_social.records["contact.email"].value
-                if "contact.email" in self.contact_social.records
+                self.contact_social.records["contact_email"].value
+                if "contact_email" in self.contact_social.records
+                else None
+            ),
+            "contact_name": (
+                self.contact_social.records["contact_name"].value
+                if "contact_name" in self.contact_social.records
                 else None
             ),
             "contact_phone": (
-                self.contact_social.records["contact.phone"].value
-                if "contact.phone" in self.contact_social.records
+                self.contact_social.records["contact_phone"].value
+                if "contact_phone" in self.contact_social.records
                 else None
             ),
-            "detected_marketing_platforms": (
-                self.marketing.detected_platforms if self.marketing else []
+            "has_email_popup": (
+                status_to_db_value(self.observations.records["has_email_popup"].status)
+                if self.observations and "has_email_popup" in self.observations.records
+                else "not_observed"
             ),
-            "marketing_confidence": (
-                self.marketing.evidence.confidence
-                if self.marketing and self.marketing.evidence
-                else 0.0
+            "has_sms_optin": (
+                status_to_db_value(self.observations.records["has_sms_optin"].status)
+                if self.observations and "has_sms_optin" in self.observations.records
+                else "not_observed"
             ),
-            "detected_sms_platforms": (
-                self.sms.detected_platforms if self.sms else []
+            "has_discount_offer": (
+                status_to_db_value(self.observations.records["has_discount_offer"].status)
+                if self.observations and "has_discount_offer" in self.observations.records
+                else "not_observed"
             ),
-            "sms_confidence": (
-                self.sms.evidence.confidence
-                if self.sms and self.sms.evidence
-                else 0.0
-            ),
-            "detected_review_apps": (
-                self.reviews.detected_platforms if self.reviews else []
-            ),
-            "reviews_confidence": (
-                self.reviews.evidence.confidence
-                if self.reviews and self.reviews.evidence
-                else 0.0
-            ),
-            "email_signup_observed": (
-                self.observations.email_signup_observed
-                if self.observations
-                else False
-            ),
-            "sms_signup_observed": (
-                self.observations.sms_signup_observed
-                if self.observations
-                else False
-            ),
-            "popup_signup_observed": (
-                self.observations.popup_signup_observed
-                if self.observations
-                else False
-            ),
-            "discount_offer": (
-                self.observations.discount_offer
+            "discount_text_sample": (
+                self.observations.discount_text_sample
                 if self.observations
                 else None
             ),
-            "discount_code": (
-                self.observations.discount_code
-                if self.observations
-                else None
+            "product_count_estimate": (
+                self.statistics.authoritative_product_count if self.statistics else None
             ),
-            "product_count": len(self.products),
             "product_sample_size": (
                 self.statistics.sample_size if self.statistics else len(self.products)
             ),
@@ -210,6 +200,17 @@ class StoreExtractionResult:
             "product_extraction_method": (
                 self.statistics.extraction_method if self.statistics else None
             ),
+            "detected_technologies": [
+                t.to_dict() for t in self.detected_technologies
+            ],
+            "technology_profile": (
+                self.technology_profile.to_dict()
+                if self.technology_profile is not None
+                else None
+            ),
+            "social_links": [
+                s.to_dict() for s in self.social_links
+            ],
             "total_evidence_records": len(self.evidence_records),
         }
 
@@ -292,53 +293,29 @@ class D3ExtractionPipeline:
             base_url=base_url,
         )
 
-        # 10. Assemble canonical EvidenceRecord collection
+        # 10. Assemble canonical DB-aligned EvidenceRecord collection
         evidence_records: list[EvidenceRecord] = []
 
-        # Platform evidence
+        # Platform evidence (stores.platform)
         if platform_result.evidence:
             evidence_records.append(platform_result.evidence)
 
-        # Marketing platform evidence
-        if marketing_result.evidence:
-            evidence_records.append(marketing_result.evidence)
-        for m_rec in marketing_result.records.values():
-            if m_rec != marketing_result.evidence and m_rec not in evidence_records:
-                evidence_records.append(m_rec)
-
-        # SMS platform evidence
-        if sms_result.evidence:
-            evidence_records.append(sms_result.evidence)
-        for s_rec in sms_result.records.values():
-            if s_rec != sms_result.evidence and s_rec not in evidence_records:
-                evidence_records.append(s_rec)
-
-        # Review app evidence
-        if review_result.evidence:
-            evidence_records.append(review_result.evidence)
-        for r_rec in review_result.records.values():
-            if r_rec != review_result.evidence and r_rec not in evidence_records:
-                evidence_records.append(r_rec)
-
-        # Dynamic DOM observation evidence
+        # Dynamic DOM observation evidence (store_profiles: has_email_popup, has_sms_optin,
+        # has_discount_offer, discount_text_sample)
         for o_rec in obs_result.records.values():
             if o_rec not in evidence_records:
                 evidence_records.append(o_rec)
 
-        # Store details evidence
+        # Store details evidence (store.name, store.about_text, country_code, category)
         for rec in store_result.records.values():
             evidence_records.append(rec)
 
-        # Contact & Social evidence
+        # Contact evidence (store_profiles: contact_email, contact_name, contact_phone)
         for rec in cs_result.records.values():
             evidence_records.append(rec)
 
-        # Product evidence (per extracted product)
-        for prod in all_products:
-            for rec in prod.records.values():
-                evidence_records.append(rec)
-
-        # Product statistics evidence
+        # Product statistics evidence (store_profiles: product_count_estimate, price_min,
+        # price_max, price_currency). Individual product.* records remain internal on all_products.
         for stat_rec in statistics_result.records.values():
             evidence_records.append(stat_rec)
 
@@ -347,6 +324,51 @@ class D3ExtractionPipeline:
             for ev in evidence_records:
                 if not ev.source_url:
                     ev.source_url = base_url
+
+        # 11. Assemble DB-compatible detected_technologies records
+        raw_technologies: list[DetectedTechnologyRecord] = [
+            *platform_result.detected_technologies,
+            *marketing_result.detected_technologies,
+            *sms_result.detected_technologies,
+            *review_result.detected_technologies,
+        ]
+        detected_technologies: list[DetectedTechnologyRecord] = []
+        seen_techs: set[tuple[str, str]] = set()
+        for tech in raw_technologies:
+            key = (tech.category, tech.name)
+            if key in seen_techs:
+                continue
+            seen_techs.add(key)
+            if not tech.source_url and base_url:
+                tech = DetectedTechnologyRecord(
+                    category=tech.category,
+                    name=tech.name,
+                    confidence=tech.confidence,
+                    evidence=tech.evidence,
+                    source_url=base_url,
+                )
+            detected_technologies.append(tech)
+
+        # 12b. Build normalized technology profile with full multi-page provenance
+        technology_profile = self._build_technology_profile(
+            platform_result=platform_result,
+            marketing_result=marketing_result,
+            sms_result=sms_result,
+            review_result=review_result,
+            base_url=base_url,
+        )
+
+        # 12. Assemble DB-compatible social_links records
+        social_links: list[SocialLinkRecord] = []
+        for s_link in cs_result.social_links:
+            if not s_link.source_url and base_url:
+                s_link = SocialLinkRecord(
+                    platform=s_link.platform,
+                    url=s_link.url,
+                    follower_count=s_link.follower_count,
+                    source_url=base_url,
+                )
+            social_links.append(s_link)
 
         return StoreExtractionResult(
             base_url=base_url,
@@ -361,6 +383,130 @@ class D3ExtractionPipeline:
             observations=obs_result,
             statistics=statistics_result,
             evidence_records=evidence_records,
+            detected_technologies=detected_technologies,
+            social_links=social_links,
+            technology_profile=technology_profile,
+        )
+
+    def _build_technology_profile(
+        self,
+        platform_result: PlatformDetectionResult,
+        marketing_result: MarketingDetectionResult,
+        sms_result: SMSDetectionResult,
+        review_result: ReviewDetectionResult,
+        base_url: str,
+    ) -> NormalizedTechnologyProfile:
+        """Assemble NormalizedTechnologyProfile from detector outputs without altering confidences."""
+        candidates: list[RawTechnologyCandidate] = []
+        fallback_dt = datetime.now(timezone.utc)
+
+        def to_observations(inds: Sequence[Any], rule_ver: str, fallback_ts: datetime) -> list[TechnologyObservation]:
+            return [
+                TechnologyObservation(
+                    source_url=getattr(ind, "source_url", "") or base_url,
+                    observed_at=getattr(ind, "observed_at", None) or fallback_ts,
+                    signal_type=ind.signal_type,
+                    indicator_name=ind.indicator_name,
+                    method=ind.method,
+                    strength=ind.strength,
+                    evidence_snippet=ind.matched_value,
+                    rule_version=rule_ver,
+                    raw_name=ind.platform,
+                )
+                for ind in inds
+            ]
+
+        # Ecommerce platform candidates
+        plat_inds = platform_result.raw_indicators or platform_result.matched_indicators
+        plat_grouped: dict[str, list[Any]] = {}
+        for ind in plat_inds:
+            plat_grouped.setdefault(ind.platform, []).append(ind)
+        plat_scores = (platform_result.confidence_breakdown or {}).get("platform_scores", {})
+        plat_fallback_ts = platform_result.evidence.observed_at if platform_result.evidence else fallback_dt
+        for plat_name, inds in plat_grouped.items():
+            is_top = plat_name == platform_result.platform
+            conf = (
+                platform_result.evidence.confidence
+                if is_top and platform_result.evidence
+                else float(plat_scores.get(plat_name, {}).get("confidence", 0.0))
+            )
+            status = (
+                platform_result.evidence.status
+                if is_top and platform_result.evidence
+                else EvidenceStatus.UNVERIFIED
+            )
+            candidates.append(
+                RawTechnologyCandidate(
+                    raw_name=plat_name,
+                    category="ecommerce",
+                    status=status,
+                    confidence=conf,
+                    active_usage_proved=False,
+                    observations=to_observations(inds, platform_result.rule_version, plat_fallback_ts),
+                    detector_version=platform_result.detector_version,
+                    rule_version=platform_result.rule_version,
+                )
+            )
+
+        # Marketing, SMS, and Review detector candidates
+        for result, category in (
+            (marketing_result, "marketing"),
+            (sms_result, "sms"),
+            (review_result, "review"),
+        ):
+            inds_all = getattr(result, "raw_indicators", None) or getattr(result, "matched_indicators", [])
+            grouped: dict[str, list[Any]] = {}
+            for ind in inds_all:
+                grouped.setdefault(ind.platform, []).append(ind)
+            res_fallback_ts = result.evidence.observed_at if result.evidence else fallback_dt
+            det_ver = getattr(result, "detector_version", "1.0")
+            rule_ver = getattr(result, "rule_version", "1.0")
+            detected_names = set(getattr(result, "detected_platforms", []))
+
+            for plat_name, inds in grouped.items():
+                info = (result.confidence_breakdown or {}).get(plat_name, {})
+                conf = float(
+                    info.get(
+                        "confidence",
+                        result.evidence.confidence if result.evidence else 0.0,
+                    )
+                )
+                status = (
+                    EvidenceStatus.FOUND
+                    if plat_name in detected_names
+                    else EvidenceStatus.UNVERIFIED
+                )
+                active_proved = any(getattr(ind, "active_usage_proved", False) for ind in inds)
+                candidates.append(
+                    RawTechnologyCandidate(
+                        raw_name=plat_name,
+                        category=category,
+                        status=status,
+                        confidence=conf,
+                        active_usage_proved=active_proved,
+                        observations=to_observations(inds, rule_ver, res_fallback_ts),
+                        detector_version=det_ver,
+                        rule_version=rule_ver,
+                    )
+                )
+
+        detector_versions = {
+            "ecommerce": platform_result.detector_version,
+            "marketing": marketing_result.detector_version,
+            "sms": sms_result.detector_version,
+            "review": review_result.detector_version,
+        }
+        rule_versions = {
+            "ecommerce": platform_result.rule_version,
+            "marketing": marketing_result.rule_version,
+            "sms": sms_result.rule_version,
+            "review": review_result.rule_version,
+        }
+        return build_normalized_technology_profile(
+            candidates=candidates,
+            fallback_source_url=base_url,
+            detector_versions=detector_versions,
+            rule_versions=rule_versions,
         )
 
     def _extract_products_from_records(

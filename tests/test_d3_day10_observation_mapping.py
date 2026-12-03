@@ -110,7 +110,7 @@ class CrawlBundle:
 # ============================================================================
 
 def test_newsletter_form_observed():
-    """Verify newsletter_form == OBSERVED produces signup.email FOUND."""
+    """Verify newsletter_form == OBSERVED produces has_email_popup FOUND."""
     extractor = ObservationExtractor()
     obs = ObservationMetadata(
         newsletter_form=TriState.OBSERVED,
@@ -121,7 +121,7 @@ def test_newsletter_form_observed():
         obs, source_url="https://store.example.com"
     )
 
-    rec = res.get_record("signup.email")
+    rec = res.get_record("has_email_popup")
     assert rec is not None
     assert rec.status == EvidenceStatus.FOUND
     assert rec.confidence == 0.85
@@ -142,7 +142,7 @@ def test_email_input_observed_with_and_without_subscription_context():
     res_context = extractor.extract_from_observation_metadata(
         obs_with_context, source_url="https://store.example.com"
     )
-    rec1 = res_context.get_record("signup.email")
+    rec1 = res_context.get_record("has_email_popup")
     assert rec1 is not None
     assert rec1.status == EvidenceStatus.FOUND
     assert rec1.confidence == 0.80
@@ -156,7 +156,7 @@ def test_email_input_observed_with_and_without_subscription_context():
     res_generic = extractor.extract_from_observation_metadata(
         obs_generic, source_url="https://store.example.com"
     )
-    rec2 = res_generic.get_record("signup.email")
+    rec2 = res_generic.get_record("has_email_popup")
     assert rec2 is not None
     assert rec2.status == EvidenceStatus.UNVERIFIED
     assert rec2.confidence == 0.50
@@ -174,7 +174,7 @@ def test_email_signup_not_observed():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    rec = res.get_record("signup.email")
+    rec = res.get_record("has_email_popup")
     assert rec is not None
     assert rec.status == EvidenceStatus.NOT_OBSERVED
     assert rec.value is None
@@ -191,7 +191,7 @@ def test_email_signup_unknown_preserves_unverified():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    rec = res.get_record("signup.email")
+    rec = res.get_record("has_email_popup")
     assert rec is not None
     assert rec.status == EvidenceStatus.UNVERIFIED
     assert rec.status != EvidenceStatus.NOT_OBSERVED
@@ -212,7 +212,7 @@ def test_phone_input_without_sms_consent_is_unverified():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    rec = res.get_record("signup.sms")
+    rec = res.get_record("has_sms_optin")
     assert rec is not None
     assert rec.status == EvidenceStatus.UNVERIFIED
     assert rec.status != EvidenceStatus.FOUND
@@ -222,7 +222,7 @@ def test_phone_input_without_sms_consent_is_unverified():
 
 
 def test_explicit_sms_related_label_and_action():
-    """Verify explicit SMS marketing/opt-in label produces signup.sms FOUND."""
+    """Verify explicit SMS marketing/opt-in label produces has_sms_optin FOUND."""
     extractor = ObservationExtractor()
     obs = ObservationMetadata(
         phone_input=TriState.OBSERVED,
@@ -232,7 +232,7 @@ def test_explicit_sms_related_label_and_action():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    rec = res.get_record("signup.sms")
+    rec = res.get_record("has_sms_optin")
     assert rec is not None
     assert rec.status == EvidenceStatus.FOUND
     assert rec.confidence == 0.85
@@ -250,17 +250,17 @@ def test_generic_phone_field_is_not_classified_as_confirmed_sms():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com/checkout"
     )
-    rec = res.get_record("signup.sms")
+    rec = res.get_record("has_sms_optin")
     assert rec.status == EvidenceStatus.UNVERIFIED
     assert rec.status != EvidenceStatus.FOUND
 
 
 # ============================================================================
-# 3. Popup & Modal Tests
+# 3. Popup & Modal Tests (Internal Only - Not Merged Into has_email_popup)
 # ============================================================================
 
 def test_promotional_popup_observed():
-    """Verify promotional_popup == OBSERVED maps to signup.popup FOUND."""
+    """Verify promotional_popup == OBSERVED stays internal and is NOT merged into has_email_popup."""
     extractor = ObservationExtractor()
     obs = ObservationMetadata(
         promotional_popup=TriState.OBSERVED,
@@ -269,11 +269,14 @@ def test_promotional_popup_observed():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    rec = res.get_record("signup.popup")
+    rec = res.get_internal_record("signup.popup")
     assert rec is not None
     assert rec.status == EvidenceStatus.FOUND
     assert rec.confidence == 0.85
     assert res.popup_signup_observed is True
+    # Unrelated promo popup without email/newsletter signals must NOT falsely mark has_email_popup as FOUND
+    assert res.get_record("has_email_popup").status == EvidenceStatus.NOT_OBSERVED
+    assert res.get_record("signup.popup") is None
 
 
 def test_generic_cookie_banner_is_not_classified_as_signup_popup():
@@ -288,7 +291,7 @@ def test_generic_cookie_banner_is_not_classified_as_signup_popup():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    rec = res.get_record("signup.popup")
+    rec = res.get_internal_record("signup.popup")
     assert rec is not None
     assert rec.status == EvidenceStatus.NOT_OBSERVED
     assert rec.value is None
@@ -307,18 +310,18 @@ def test_unrelated_dialog_modal_is_not_classified_as_signup_popup():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    rec = res.get_record("signup.popup")
+    rec = res.get_internal_record("signup.popup")
     assert rec is not None
     assert rec.status == EvidenceStatus.NOT_OBSERVED
     assert res.popup_signup_observed is False
 
 
 # ============================================================================
-# 4. Discount Offer and Discount Code Tests
+# 4. Discount Offer and Discount Text Sample Tests
 # ============================================================================
 
 def test_discount_offer_with_visible_text():
-    """Verify visible promotion/offer text is extracted without fabrication."""
+    """Verify visible promotion/offer text maps to has_discount_offer and discount_text_sample."""
     extractor = ObservationExtractor()
     obs = ObservationMetadata(
         promotional_popup=TriState.OBSERVED,
@@ -327,15 +330,18 @@ def test_discount_offer_with_visible_text():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    rec = res.get_record("promotion.discount_offer")
-    assert rec is not None
-    assert rec.status == EvidenceStatus.FOUND
-    assert "15% off" in str(rec.value)
-    assert res.discount_offer == rec.value
+    offer_rec = res.get_record("has_discount_offer")
+    assert offer_rec is not None
+    assert offer_rec.status == EvidenceStatus.FOUND
+    sample_rec = res.get_record("discount_text_sample")
+    assert sample_rec is not None
+    assert sample_rec.status == EvidenceStatus.FOUND
+    assert "15% off" in str(sample_rec.value)
+    assert res.discount_text_sample == sample_rec.value
 
 
 def test_discount_code_with_visible_code():
-    """Verify visible discount code is extracted accurately without fabrication."""
+    """Verify discount code is kept internal and NOT emitted as a DB-facing field."""
     extractor = ObservationExtractor()
     obs = ObservationMetadata(
         promotional_popup=TriState.OBSERVED,
@@ -344,7 +350,9 @@ def test_discount_code_with_visible_code():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    rec = res.get_record("promotion.discount_code")
+    assert res.get_record("promotion.discount_code") is None
+    assert res.get_record("discount_code") is None
+    rec = res.get_internal_record("promotion.discount_code")
     assert rec is not None
     assert rec.status == EvidenceStatus.FOUND
     assert rec.value == "SAVE20"
@@ -361,21 +369,25 @@ def test_promotional_popup_without_discount_details():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    # Popup/modal evidence is distinct and preserved as FOUND
-    rec_popup = res.get_record("signup.popup")
+    # Popup/modal evidence is distinct and preserved internally as FOUND
+    rec_popup = res.get_internal_record("signup.popup")
     assert rec_popup is not None
     assert rec_popup.status == EvidenceStatus.FOUND
     assert res.popup_signup_observed is True
 
     # Discount offer is NOT fabricated as FOUND when popup lacks discount evidence
-    rec_offer = res.get_record("promotion.discount_offer")
+    rec_offer = res.get_record("has_discount_offer")
     assert rec_offer is not None
     assert rec_offer.status == EvidenceStatus.UNVERIFIED
     assert rec_offer.value is None
-    assert res.discount_offer is None
+    rec_sample = res.get_record("discount_text_sample")
+    assert rec_sample is not None
+    assert rec_sample.status == EvidenceStatus.UNVERIFIED
+    assert rec_sample.value is None
+    assert res.discount_text_sample is None
 
     # Code is NOT fabricated
-    rec_code = res.get_record("promotion.discount_code")
+    rec_code = res.get_internal_record("promotion.discount_code")
     assert rec_code is not None
     assert rec_code.status == EvidenceStatus.NOT_OBSERVED
     assert rec_code.value is None
@@ -391,11 +403,15 @@ def test_no_fabricated_discount_value_or_code():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    rec_offer = res.get_record("promotion.discount_offer")
+    rec_offer = res.get_record("has_discount_offer")
     assert rec_offer.status == EvidenceStatus.NOT_OBSERVED
     assert rec_offer.value is None
 
-    rec_code = res.get_record("promotion.discount_code")
+    rec_sample = res.get_record("discount_text_sample")
+    assert rec_sample.status == EvidenceStatus.NOT_OBSERVED
+    assert rec_sample.value is None
+
+    rec_code = res.get_internal_record("promotion.discount_code")
     assert rec_code.status == EvidenceStatus.NOT_OBSERVED
     assert rec_code.value is None
 
@@ -435,18 +451,20 @@ def test_multiple_crawl_records_conflicting_observations():
     res = extractor.extract_from_crawl_bundle(bundle)
 
     # Positive observation from rec_b wins
-    email_rec = res.get_record("signup.email")
+    email_rec = res.get_record("has_email_popup")
     assert email_rec.status == EvidenceStatus.FOUND
     assert email_rec.source_url == "https://store.example.com"
 
-    popup_rec = res.get_record("signup.popup")
+    popup_rec = res.get_internal_record("signup.popup")
     assert popup_rec.status == EvidenceStatus.FOUND
 
-    offer_rec = res.get_record("promotion.discount_offer")
+    offer_rec = res.get_record("has_discount_offer")
     assert offer_rec.status == EvidenceStatus.FOUND
-    assert "10% off" in str(offer_rec.value)
+    sample_rec = res.get_record("discount_text_sample")
+    assert sample_rec.status == EvidenceStatus.FOUND
+    assert "10% off" in str(sample_rec.value)
 
-    code_rec = res.get_record("promotion.discount_code")
+    code_rec = res.get_internal_record("promotion.discount_code")
     assert code_rec.status == EvidenceStatus.FOUND
     assert code_rec.value == "WELCOME10"
 
@@ -476,7 +494,7 @@ def test_source_url_and_timestamp_propagation():
     )
 
     res = extractor.extract_from_crawl_records([rec2, rec1])
-    email_rec = res.get_record("signup.email")
+    email_rec = res.get_record("has_email_popup")
     assert email_rec.observed_at == datetime(2026, 11, 25, 8, 30, 0, tzinfo=timezone.utc)
     assert email_rec.source_url == "https://store.example.com/canonical-home"
 
@@ -567,11 +585,12 @@ def test_d2_scroll_observation_does_not_cause_false_positives():
     res = extractor.extract_from_observation_metadata(
         obs, source_url="https://store.example.com"
     )
-    assert res.get_record("signup.email").status == EvidenceStatus.UNVERIFIED
-    assert res.get_record("signup.sms").status == EvidenceStatus.UNVERIFIED
-    assert res.get_record("signup.popup").status == EvidenceStatus.NOT_OBSERVED
-    assert res.get_record("promotion.discount_offer").status == EvidenceStatus.NOT_OBSERVED
-    assert res.get_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
+    assert res.get_record("has_email_popup").status == EvidenceStatus.UNVERIFIED
+    assert res.get_record("has_sms_optin").status == EvidenceStatus.UNVERIFIED
+    assert res.get_internal_record("signup.popup").status == EvidenceStatus.NOT_OBSERVED
+    assert res.get_record("has_discount_offer").status == EvidenceStatus.NOT_OBSERVED
+    assert res.get_record("discount_text_sample").status == EvidenceStatus.NOT_OBSERVED
+    assert res.get_internal_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
 
 
 def test_unknown_states_across_all_observation_fields():
@@ -611,8 +630,8 @@ def test_unknown_states_across_all_observation_fields():
     res_inc = extractor.extract_from_observation_metadata(
         obs_incomplete, source_url="https://store.example.com"
     )
-    assert res_inc.get_record("signup.email").status == EvidenceStatus.UNVERIFIED
-    assert res_inc.get_record("signup.popup").status == EvidenceStatus.UNVERIFIED
+    assert res_inc.get_record("has_email_popup").status == EvidenceStatus.UNVERIFIED
+    assert res_inc.get_internal_record("signup.popup").status == EvidenceStatus.UNVERIFIED
 
 
 def test_visible_page_evidence_discount_and_currency_offers():
@@ -633,10 +652,12 @@ def test_visible_page_evidence_discount_and_currency_offers():
         ),
     )
     res = extractor.extract_from_crawl_record(rec)
-    offer_rec = res.get_record("promotion.discount_offer")
-    code_rec = res.get_record("promotion.discount_code")
+    offer_rec = res.get_record("has_discount_offer")
+    sample_rec = res.get_record("discount_text_sample")
+    code_rec = res.get_internal_record("promotion.discount_code")
     assert offer_rec.status == EvidenceStatus.FOUND
-    assert "$20 off your first order" in str(offer_rec.value)
+    assert sample_rec.status == EvidenceStatus.FOUND
+    assert "$20 off your first order" in str(sample_rec.value)
     assert code_rec.status == EvidenceStatus.FOUND
     assert code_rec.value == "SAVE20"
 
@@ -659,8 +680,9 @@ def test_negative_cases_prevent_unsupported_claims():
         ),
     )
     prod_obs = extractor.extract_from_crawl_record(product_rec)
-    assert prod_obs.get_record("promotion.discount_offer").status == EvidenceStatus.NOT_OBSERVED
-    assert prod_obs.get_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
+    assert prod_obs.get_record("has_discount_offer").status == EvidenceStatus.NOT_OBSERVED
+    assert prod_obs.get_record("discount_text_sample").status == EvidenceStatus.NOT_OBSERVED
+    assert prod_obs.get_internal_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
 
     # 2. Negated discount / SMS phrasing & non-promo code words
     neg_rec = CrawlRecord(
@@ -676,9 +698,10 @@ def test_negative_cases_prevent_unsupported_claims():
         ),
     )
     neg_obs = extractor.extract_from_crawl_record(neg_rec)
-    assert neg_obs.get_record("signup.sms").status == EvidenceStatus.UNVERIFIED
-    assert neg_obs.get_record("promotion.discount_offer").status == EvidenceStatus.NOT_OBSERVED
-    assert neg_obs.get_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
+    assert neg_obs.get_record("has_sms_optin").status == EvidenceStatus.UNVERIFIED
+    assert neg_obs.get_record("has_discount_offer").status == EvidenceStatus.NOT_OBSERVED
+    assert neg_obs.get_record("discount_text_sample").status == EvidenceStatus.NOT_OBSERVED
+    assert neg_obs.get_internal_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
 
     # 3. Cookie dialog containing "save" or "off" must not become signup.popup FOUND
     cookie_modal_obs = ObservationMetadata(
@@ -691,8 +714,8 @@ def test_negative_cases_prevent_unsupported_claims():
     cookie_res = extractor.extract_from_observation_metadata(
         cookie_modal_obs, source_url="https://store.example.com/"
     )
-    assert cookie_res.get_record("signup.popup").status == EvidenceStatus.NOT_OBSERVED
-    assert cookie_res.get_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
+    assert cookie_res.get_internal_record("signup.popup").status == EvidenceStatus.NOT_OBSERVED
+    assert cookie_res.get_internal_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
 
     # 4. Collection page product-card sale text without popup is not treated as store promo
     collection_rec = CrawlRecord(
@@ -705,7 +728,7 @@ def test_negative_cases_prevent_unsupported_claims():
         observation_metadata=ObservationMetadata(promotional_popup=TriState.NOT_OBSERVED),
     )
     col_obs = extractor.extract_from_crawl_record(collection_rec)
-    assert col_obs.get_record("promotion.discount_offer").status == EvidenceStatus.NOT_OBSERVED
+    assert col_obs.get_record("has_discount_offer").status == EvidenceStatus.NOT_OBSERVED
 
     # 5. Offer with "no promo code needed" keeps offer FOUND and code NOT_OBSERVED
     auto_offer_rec = CrawlRecord(
@@ -718,9 +741,10 @@ def test_negative_cases_prevent_unsupported_claims():
         observation_metadata=ObservationMetadata(promotional_popup=TriState.OBSERVED),
     )
     auto_obs = extractor.extract_from_crawl_record(auto_offer_rec)
-    assert auto_obs.get_record("promotion.discount_offer").status == EvidenceStatus.FOUND
-    assert "20% off" in str(auto_obs.get_record("promotion.discount_offer").value)
-    assert auto_obs.get_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
+    assert auto_obs.get_record("has_discount_offer").status == EvidenceStatus.FOUND
+    assert auto_obs.get_record("discount_text_sample").status == EvidenceStatus.FOUND
+    assert "20% off" in str(auto_obs.get_record("discount_text_sample").value)
+    assert auto_obs.get_internal_record("promotion.discount_code").status == EvidenceStatus.NOT_OBSERVED
 
 
 # ============================================================================
@@ -728,7 +752,7 @@ def test_negative_cases_prevent_unsupported_claims():
 # ============================================================================
 
 def test_pipeline_integration_with_observation_mapping():
-    """Verify D3ExtractionPipeline integrates observation mapping cleanly."""
+    """Verify D3ExtractionPipeline integrates observation mapping cleanly with DB-aligned field keys."""
     bundle = CrawlBundle(
         base_url="https://mystore.example.com",
         records=[
@@ -760,32 +784,38 @@ def test_pipeline_integration_with_observation_mapping():
     assert result.observations.email_signup_observed is True
     assert result.observations.sms_signup_observed is True
     assert result.observations.popup_signup_observed is True
-    assert result.observations.discount_offer is not None
-    assert "15% off" in result.observations.discount_offer
+    assert result.observations.discount_text_sample is not None
+    assert "15% off" in result.observations.discount_text_sample
     assert result.observations.discount_code == "WELCOME15"
 
-    # EvidenceRecords present in unified collection
-    email_ev = result.get_evidence("signup.email")
+    # DB-aligned EvidenceRecords present in unified collection
+    email_ev = result.get_evidence("has_email_popup")
     assert email_ev is not None
     assert email_ev.status == EvidenceStatus.FOUND
 
-    sms_ev = result.get_evidence("signup.sms")
+    sms_ev = result.get_evidence("has_sms_optin")
     assert sms_ev is not None
     assert sms_ev.status == EvidenceStatus.FOUND
 
-    offer_ev = result.get_evidence("promotion.discount_offer")
+    offer_ev = result.get_evidence("has_discount_offer")
     assert offer_ev is not None
     assert offer_ev.status == EvidenceStatus.FOUND
 
-    code_ev = result.get_evidence("promotion.discount_code")
-    assert code_ev is not None
-    assert code_ev.status == EvidenceStatus.FOUND
-    assert code_ev.value == "WELCOME15"
+    sample_ev = result.get_evidence("discount_text_sample")
+    assert sample_ev is not None
+    assert sample_ev.status == EvidenceStatus.FOUND
+    assert "15% off" in str(sample_ev.value)
+
+    # Nonexistent DB field discount_code and internal signup.popup must NOT be emitted
+    assert result.get_evidence("discount_code") is None
+    assert result.get_evidence("promotion.discount_code") is None
+    assert result.get_evidence("signup.popup") is None
 
     # Dictionary serialization check
     data_dict = result.to_dict()
-    assert data_dict["email_signup_observed"] is True
-    assert data_dict["sms_signup_observed"] is True
-    assert data_dict["popup_signup_observed"] is True
-    assert "15% off" in data_dict["discount_offer"]
-    assert data_dict["discount_code"] == "WELCOME15"
+    assert data_dict["has_email_popup"] == "found"
+    assert data_dict["has_sms_optin"] == "found"
+    assert data_dict["has_discount_offer"] == "found"
+    assert "15% off" in data_dict["discount_text_sample"]
+    assert "discount_code" not in data_dict
+    assert "popup_signup_observed" not in data_dict

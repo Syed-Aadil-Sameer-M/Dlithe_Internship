@@ -167,7 +167,7 @@ def test_aggregation_all_unavailable():
 
     assert res.platform.evidence.status == EvidenceStatus.UNAVAILABLE
     assert res.store.records["store.name"].status == EvidenceStatus.UNAVAILABLE
-    assert res.contact_social.records["contact.email"].status == EvidenceStatus.UNAVAILABLE
+    assert res.contact_social.records["contact_email"].status == EvidenceStatus.UNAVAILABLE
     assert len(res.products) == 0
 
 
@@ -198,7 +198,7 @@ def test_aggregation_all_error():
 
     assert res.platform.evidence.status == EvidenceStatus.ERROR
     assert res.store.records["store.name"].status == EvidenceStatus.ERROR
-    assert res.contact_social.records["contact.email"].status == EvidenceStatus.ERROR
+    assert res.contact_social.records["contact_email"].status == EvidenceStatus.ERROR
     assert len(res.products) == 0
 
 
@@ -228,7 +228,7 @@ def test_aggregation_mixed_blocked_and_unavailable():
 
     assert res.platform.evidence.status == EvidenceStatus.BLOCKED
     assert res.store.records["store.name"].status == EvidenceStatus.BLOCKED
-    assert res.contact_social.records["contact.email"].status == EvidenceStatus.BLOCKED
+    assert res.contact_social.records["contact_email"].status == EvidenceStatus.BLOCKED
 
 
 def test_aggregation_mixed_blocked_and_error():
@@ -257,7 +257,7 @@ def test_aggregation_mixed_blocked_and_error():
 
     assert res.platform.evidence.status == EvidenceStatus.BLOCKED
     assert res.store.records["store.name"].status == EvidenceStatus.BLOCKED
-    assert res.contact_social.records["contact.email"].status == EvidenceStatus.BLOCKED
+    assert res.contact_social.records["contact_email"].status == EvidenceStatus.BLOCKED
 
 
 def test_aggregation_mixed_accessible_and_inaccessible():
@@ -322,11 +322,12 @@ def test_aggregation_mixed_accessible_and_inaccessible():
     assert res.store.records["store.name"].status == EvidenceStatus.FOUND
     assert res.store.records["store.name"].value == "Zenith Outdoor Gear"
 
-    assert res.contact_social.records["contact.email"].status == EvidenceStatus.FOUND
-    assert res.contact_social.records["contact.email"].value == "support@zenithoutdoors.com"
+    assert res.contact_social.records["contact_email"].status == EvidenceStatus.FOUND
+    assert res.contact_social.records["contact_email"].value == "support@zenithoutdoors.com"
 
-    assert res.contact_social.records["social.instagram"].status == EvidenceStatus.FOUND
-    assert res.contact_social.records["social.instagram"].value == "https://www.instagram.com/zenithoutdoors/"
+    assert res.contact_social.get_social_record("instagram").status == EvidenceStatus.FOUND
+    assert res.contact_social.get_social_link("instagram").url == "https://www.instagram.com/zenithoutdoors/"
+    assert any(s.platform == "instagram" and s.url == "https://www.instagram.com/zenithoutdoors/" for s in res.social_links)
 
     assert len(res.products) == 1
     assert res.products[0].get("product.title") == "Trek Mountain Tent"
@@ -383,8 +384,8 @@ def test_earliest_timestamp_preserved_across_all_modules():
     assert res.store.records["store.about_text"].observed_at == expected_dt
 
     # 3. Contact/social evidence observed_at
-    assert res.contact_social.records["contact.email"].observed_at == expected_dt
-    assert res.contact_social.records["social.instagram"].observed_at == expected_dt
+    assert res.contact_social.records["contact_email"].observed_at == expected_dt
+    assert res.contact_social.get_social_record("instagram").observed_at == expected_dt
 
 
 # ============================================================================
@@ -416,5 +417,5 @@ def test_unicode_currency_and_phone_noise_verification():
     # tel: link with JPY symbol is filtered out
     html = '<html><body><a href="tel:¥987654321">Call us</a></body></html>'
     contact_res = extract_contact_and_social(html, source_url="https://example.jp")
-    assert contact_res.get_record("contact.phone").status == EvidenceStatus.NOT_OBSERVED
-    assert contact_res.get_record("contact.phone").value is None
+    assert contact_res.get_record("contact_phone").status == EvidenceStatus.NOT_OBSERVED
+    assert contact_res.get_record("contact_phone").value is None

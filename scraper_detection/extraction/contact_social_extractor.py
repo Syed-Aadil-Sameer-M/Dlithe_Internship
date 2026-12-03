@@ -8,6 +8,7 @@ Strictly adheres to the EvidenceRecord contract and never invents or guesses fac
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -21,19 +22,44 @@ from scraper_detection.schemas.evidence import (
     EvidenceMethod,
     EvidenceRecord,
     EvidenceStatus,
+    SocialLinkRecord,
     map_access_state,
     parse_iso_timestamp,
 )
 
 SUPPORTED_CONTACT_FIELDS: tuple[str, ...] = (
-    "contact.email",
-    "contact.phone",
-    "social.instagram",
-    "social.facebook",
-    "social.youtube",
-    "social.twitter",
-    "social.linkedin",
+    "contact_email",
+    "contact_name",
+    "contact_phone",
 )
+
+SOCIAL_PLATFORMS: tuple[str, ...] = (
+    "instagram",
+    "facebook",
+    "youtube",
+    "twitter",
+    "linkedin",
+)
+
+GENERIC_CONTACT_NAME_NOISE: frozenset[str] = frozenset({
+    "customer service",
+    "customer support",
+    "customer care",
+    "support team",
+    "sales team",
+    "technical support",
+    "billing support",
+    "general inquiries",
+    "contact us",
+    "help desk",
+    "support",
+    "sales",
+    "info",
+    "admin",
+    "team",
+    "privacy policy",
+    "terms of service",
+})
 
 # Obvious noise domains and dummy emails to exclude
 DISALLOWED_EMAIL_DOMAINS: set[str] = {
@@ -87,20 +113,22 @@ PREFERRED_EMAIL_PREFIXES: tuple[str, ...] = (
 
 # Known social domains
 SOCIAL_DOMAINS: dict[str, str] = {
-    "instagram": "social.instagram",
-    "facebook": "social.facebook",
-    "youtube": "social.youtube",
-    "twitter": "social.twitter",
-    "x": "social.twitter",
-    "linkedin": "social.linkedin",
+    "instagram": "instagram",
+    "facebook": "facebook",
+    "youtube": "youtube",
+    "twitter": "twitter",
+    "x": "twitter",
+    "linkedin": "linkedin",
 }
 
 
 @dataclass
 class ExtractedContactSocial:
-    """Represents extracted contact and social evidence records."""
+    """Represents extracted contact EvidenceRecords and DB-compatible social links."""
 
     records: dict[str, EvidenceRecord] = field(default_factory=dict)
+    social_links: list[SocialLinkRecord] = field(default_factory=list)
+    internal_social_records: dict[str, EvidenceRecord] = field(default_factory=dict)
 
     def get(self, field_name: str, default: Any = None) -> Any:
         record = self.records.get(field_name)
@@ -111,12 +139,25 @@ class ExtractedContactSocial:
     def get_record(self, field_name: str) -> EvidenceRecord | None:
         return self.records.get(field_name)
 
+    def get_social_link(self, platform: str) -> SocialLinkRecord | None:
+        target = platform.strip().lower()
+        for link in self.social_links:
+            if link.platform.lower() == target:
+                return link
+        return None
+
+    def get_social_record(self, platform: str) -> EvidenceRecord | None:
+        return self.internal_social_records.get(platform.strip().lower())
+
     def is_found(self, field_name: str) -> bool:
         record = self.records.get(field_name)
         return bool(record and record.status == EvidenceStatus.FOUND)
 
     def to_evidence_list(self) -> list[EvidenceRecord]:
         return list(self.records.values())
+
+    def to_social_links(self) -> list[SocialLinkRecord]:
+        return list(self.social_links)
 
     def __getitem__(self, field_name: str) -> EvidenceRecord:
         return self.records[field_name]
@@ -149,17 +190,20 @@ class ContactSocialExtractor:
         # 1. Business Email Extraction
         email, email_method, email_conf = self._extract_business_email(soup)
 
-        # 2. Business Phone Extraction
+        # 2. Business Contact Name Extraction
+        contact_name, name_method, name_conf = self._extract_contact_name(soup)
+
+        # 3. Business Phone Extraction
         phone, phone_method, phone_conf = self._extract_business_phone(soup)
 
-        # 3. Social Profile Links Extraction
-        social_links = self._extract_social_links(soup, source_url)
+        # 4. Social Profile Links Extraction
+        social_links_map = self._extract_social_links(soup, source_url)
 
         records: dict[str, EvidenceRecord] = {}
 
-        # contact.email
-        records["contact.email"] = EvidenceRecord(
-            field="contact.email",
+        # contact_email
+        records["contact_email"] = EvidenceRecord(
+            field="contact_email",
             value=email,
             status=EvidenceStatus.FOUND if email else EvidenceStatus.NOT_OBSERVED,
             source_url=source_url,
@@ -168,9 +212,20 @@ class ContactSocialExtractor:
             confidence=email_conf if email else self.confidence,
         )
 
-        # contact.phone
-        records["contact.phone"] = EvidenceRecord(
-            field="contact.phone",
+        # contact_name
+        records["contact_name"] = EvidenceRecord(
+            field="contact_name",
+            value=contact_name,
+            status=EvidenceStatus.FOUND if contact_name else EvidenceStatus.NOT_OBSERVED,
+            source_url=source_url,
+            observed_at=observed_at,
+            method=name_method if contact_name else EvidenceMethod.DOM,
+            confidence=name_conf if contact_name else self.confidence,
+        )
+
+        # contact_phone
+        records["contact_phone"] = EvidenceRecord(
+            field="contact_phone",
             value=phone,
             status=EvidenceStatus.FOUND if phone else EvidenceStatus.NOT_OBSERVED,
             source_url=source_url,
@@ -179,12 +234,22 @@ class ContactSocialExtractor:
             confidence=phone_conf if phone else self.confidence,
         )
 
-        # social profiles
-        for platform_key in ("instagram", "facebook", "youtube", "twitter", "linkedin"):
-            field_name = f"social.{platform_key}"
-            url_val = social_links.get(platform_key)
-            records[field_name] = EvidenceRecord(
-                field=field_name,
+        # DB-compatible social links (platform, url, follower_count, source_url)
+        social_links_list: list[SocialLinkRecord] = []
+        internal_social_records: dict[str, EvidenceRecord] = {}
+        for platform_key in SOCIAL_PLATFORMS:
+            url_val = social_links_map.get(platform_key)
+            if url_val:
+                social_links_list.append(
+                    SocialLinkRecord(
+                        platform=platform_key,
+                        url=url_val,
+                        follower_count=None,
+                        source_url=source_url,
+                    )
+                )
+            internal_social_records[platform_key] = EvidenceRecord(
+                field="social_links",
                 value=url_val,
                 status=EvidenceStatus.FOUND if url_val else EvidenceStatus.NOT_OBSERVED,
                 source_url=source_url,
@@ -193,7 +258,11 @@ class ContactSocialExtractor:
                 confidence=0.95 if url_val else self.confidence,
             )
 
-        return ExtractedContactSocial(records=records)
+        return ExtractedContactSocial(
+            records=records,
+            social_links=social_links_list,
+            internal_social_records=internal_social_records,
+        )
 
     def extract_from_crawl_record(self, record: Any) -> ExtractedContactSocial:
         """Extract from a D2 CrawlRecord object, dict, or duck-type."""
@@ -228,18 +297,7 @@ class ContactSocialExtractor:
         # Inaccessible / non-accessible records preserve their access status
         inaccessible_status = map_access_state(access_state)
         if inaccessible_status is not None:
-            records: dict[str, EvidenceRecord] = {}
-            for fld in SUPPORTED_CONTACT_FIELDS:
-                records[fld] = EvidenceRecord(
-                    field=fld,
-                    value=None,
-                    status=inaccessible_status,
-                    source_url=source_url,
-                    observed_at=observed_at,
-                    method=EvidenceMethod.DOM,
-                    confidence=self.confidence,
-                )
-            return ExtractedContactSocial(records=records)
+            return self._build_status_result(inaccessible_status, source_url, observed_at)
 
         html = getattr(record, "rendered_html", "")
         if not html and isinstance(record, dict):
@@ -276,6 +334,20 @@ class ContactSocialExtractor:
                 method=EvidenceMethod.DOM,
                 confidence=self.confidence,
             )
+
+        combined_social_records: dict[str, EvidenceRecord] = {
+            plat: EvidenceRecord(
+                field="social_links",
+                value=None,
+                status=EvidenceStatus.NOT_OBSERVED,
+                source_url="",
+                observed_at=now,
+                method=EvidenceMethod.URL,
+                confidence=self.confidence,
+            )
+            for plat in SOCIAL_PLATFORMS
+        }
+        combined_social_links: dict[str, SocialLinkRecord] = {}
 
         for rec in records:
             record_count += 1
@@ -314,6 +386,18 @@ class ContactSocialExtractor:
                 if combined_records[fld].value is None and extracted.is_found(fld):
                     combined_records[fld] = extracted[fld]
 
+            for s_link in extracted.social_links:
+                if s_link.platform not in combined_social_links:
+                    combined_social_links[s_link.platform] = s_link
+            for plat in SOCIAL_PLATFORMS:
+                s_rec = extracted.internal_social_records.get(plat)
+                if (
+                    combined_social_records[plat].value is None
+                    and s_rec is not None
+                    and s_rec.status == EvidenceStatus.FOUND
+                ):
+                    combined_social_records[plat] = s_rec
+
         effective_time = earliest_time if earliest_time is not None else now
 
         # If no records were accessible, aggregate by priority:
@@ -326,26 +410,31 @@ class ContactSocialExtractor:
             else:
                 aggregate_status = EvidenceStatus.ERROR
 
-            for fld in SUPPORTED_CONTACT_FIELDS:
-                combined_records[fld] = EvidenceRecord(
-                    field=fld,
-                    value=None,
-                    status=aggregate_status,
-                    source_url=first_source_url,
-                    observed_at=effective_time,
-                    method=EvidenceMethod.DOM,
-                    confidence=self.confidence,
-                )
+            return self._build_status_result(aggregate_status, first_source_url, effective_time)
         elif first_source_url:
             for fld in SUPPORTED_CONTACT_FIELDS:
                 if not combined_records[fld].source_url:
                     combined_records[fld].source_url = first_source_url
+            for plat in SOCIAL_PLATFORMS:
+                if not combined_social_records[plat].source_url:
+                    combined_social_records[plat].source_url = first_source_url
 
         if earliest_time is not None:
             for fld in SUPPORTED_CONTACT_FIELDS:
                 combined_records[fld].observed_at = earliest_time
+            for plat in SOCIAL_PLATFORMS:
+                combined_social_records[plat].observed_at = earliest_time
 
-        return ExtractedContactSocial(records=combined_records)
+        ordered_social_links = [
+            combined_social_links[plat]
+            for plat in SOCIAL_PLATFORMS
+            if plat in combined_social_links
+        ]
+        return ExtractedContactSocial(
+            records=combined_records,
+            social_links=ordered_social_links,
+            internal_social_records=combined_social_records,
+        )
 
     def _extract_business_email(
         self,
@@ -667,8 +756,111 @@ class ContactSocialExtractor:
 
         return True
 
+    def _extract_contact_name(
+        self,
+        soup: BeautifulSoup,
+    ) -> tuple[str | None, EvidenceMethod, float]:
+        """Conservatively extract an explicit public contact person name from JSON-LD or labeled DOM text."""
+        # 1. JSON-LD ContactPoint / Person
+        for script in soup.find_all(
+            "script",
+            type=lambda t: t and "application/ld+json" in t.lower(),
+        ):
+            content = script.string or script.get_text()
+            if not content or not content.strip():
+                continue
+            try:
+                data = json.loads(content)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+            json_name = self._find_contact_name_in_json(data)
+            if json_name:
+                return json_name, EvidenceMethod.JSON_LD, 0.90
+
+        # 2. Explicit labeled contact person in contact/footer/team sections or page text
+        contact_containers = soup.find_all(
+            attrs={
+                "class": lambda c: c
+                and any(w in (c if isinstance(c, str) else " ".join(c)).lower() for w in ("contact", "footer", "support", "help", "about", "team"))
+            }
+        )
+        search_texts = [el.get_text("\n", strip=True) for el in contact_containers]
+        if not search_texts:
+            search_texts = [soup.get_text("\n", strip=True)]
+
+        label_pattern = re.compile(
+            r"(?im)^[ \t]*(?:contact\s+(?:person|name)|attn|representative|founder|co-founder|owner)\s*[:\-]\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})[ \t]*$"
+        )
+        inline_pattern = re.compile(
+            r"(?i)\b(?:contact\s+(?:person|name)|attn)\s*[:\-]\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){1,3})\b"
+        )
+        for text in search_texts:
+            if not text:
+                continue
+            for pat in (label_pattern, inline_pattern):
+                for m in pat.finditer(text):
+                    cand = re.sub(r"\s+", " ", m.group(1)).strip(" .,;:")
+                    if self._is_valid_contact_name(cand):
+                        return cand, EvidenceMethod.REGEX, 0.85
+
+        return None, EvidenceMethod.DOM, self.confidence
+
+    def _find_contact_name_in_json(self, data: Any) -> str | None:
+        if isinstance(data, list):
+            for item in data:
+                found = self._find_contact_name_in_json(item)
+                if found:
+                    return found
+        elif isinstance(data, dict):
+            if "@graph" in data:
+                found = self._find_contact_name_in_json(data["@graph"])
+                if found:
+                    return found
+
+            raw_type = data.get("@type", "")
+            type_list = raw_type if isinstance(raw_type, list) else [raw_type]
+            norm_types = {
+                str(t).strip().lower().replace("https://schema.org/", "").replace("http://schema.org/", "")
+                for t in type_list
+                if t
+            }
+
+            if "contactpoint" in norm_types or "person" in norm_types:
+                raw_name = data.get("name")
+                if isinstance(raw_name, str):
+                    cleaned = re.sub(r"\s+", " ", raw_name).strip()
+                    if self._is_valid_contact_name(cleaned):
+                        return cleaned
+
+            for nested_key in ("contactPoint", "founder"):
+                if nested_key in data:
+                    found = self._find_contact_name_in_json(data[nested_key])
+                    if found:
+                        return found
+        return None
+
+    def _is_valid_contact_name(self, name: str) -> bool:
+        if not name or len(name) < 3 or len(name) > 60:
+            return False
+        if any(ch.isdigit() for ch in name) or "@" in name or "http" in name.lower():
+            return False
+        if name.lower().strip() in GENERIC_CONTACT_NAME_NOISE:
+            return False
+        words = name.split()
+        if len(words) < 1 or len(words) > 4:
+            return False
+        return True
+
     def _build_empty_result(
         self,
+        source_url: str,
+        observed_at: datetime,
+    ) -> ExtractedContactSocial:
+        return self._build_status_result(EvidenceStatus.NOT_OBSERVED, source_url, observed_at)
+
+    def _build_status_result(
+        self,
+        status: EvidenceStatus,
         source_url: str,
         observed_at: datetime,
     ) -> ExtractedContactSocial:
@@ -677,13 +869,29 @@ class ContactSocialExtractor:
             records[fld] = EvidenceRecord(
                 field=fld,
                 value=None,
-                status=EvidenceStatus.NOT_OBSERVED,
+                status=status,
                 source_url=source_url,
                 observed_at=observed_at,
                 method=EvidenceMethod.DOM,
                 confidence=self.confidence,
             )
-        return ExtractedContactSocial(records=records)
+        internal_social_records: dict[str, EvidenceRecord] = {
+            plat: EvidenceRecord(
+                field="social_links",
+                value=None,
+                status=status,
+                source_url=source_url,
+                observed_at=observed_at,
+                method=EvidenceMethod.DOM,
+                confidence=self.confidence,
+            )
+            for plat in SOCIAL_PLATFORMS
+        }
+        return ExtractedContactSocial(
+            records=records,
+            social_links=[],
+            internal_social_records=internal_social_records,
+        )
 
 
 def extract_contact_and_social(

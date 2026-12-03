@@ -28,8 +28,8 @@ from scraper_detection.schemas.evidence import (
 SUPPORTED_STORE_FIELDS: tuple[str, ...] = (
     "store.name",
     "store.about_text",
-    "store.country",
-    "store.category",
+    "country_code",
+    "category",
 )
 
 # Common generic title suffixes or prefixes to strip when extracting clean store name
@@ -344,9 +344,9 @@ class StoreExtractor:
                 confidence=self.confidence,
             )
 
-        # store.country
-        records["store.country"] = EvidenceRecord(
-            field="store.country",
+        # country_code
+        records["country_code"] = EvidenceRecord(
+            field="country_code",
             value=country_val if country_status == EvidenceStatus.FOUND else None,
             status=country_status,
             source_url=source_url,
@@ -355,9 +355,9 @@ class StoreExtractor:
             confidence=country_conf,
         )
 
-        # store.category
-        records["store.category"] = EvidenceRecord(
-            field="store.category",
+        # category
+        records["category"] = EvidenceRecord(
+            field="category",
             value=cat_val if cat_status == EvidenceStatus.FOUND else None,
             status=cat_status,
             source_url=source_url,
@@ -505,20 +505,20 @@ class StoreExtractor:
                     combined_records["store.about_text"] = extracted["store.about_text"]
 
             if inaccessible_status is None:
-                if "store.country" in extracted:
-                    country_candidates.append(extracted["store.country"])
-                if "store.category" in extracted:
-                    category_candidates.append(extracted["store.category"])
+                if "country_code" in extracted:
+                    country_candidates.append(extracted["country_code"])
+                if "category" in extracted:
+                    category_candidates.append(extracted["category"])
 
         if has_accessible:
-            combined_records["store.country"] = self._aggregate_store_field(
-                field_name="store.country",
+            combined_records["country_code"] = self._aggregate_store_field(
+                field_name="country_code",
                 candidates=country_candidates,
                 fallback_url=first_source_url,
                 effective_time=earliest_time if earliest_time is not None else now,
             )
-            combined_records["store.category"] = self._aggregate_store_field(
-                field_name="store.category",
+            combined_records["category"] = self._aggregate_store_field(
+                field_name="category",
                 candidates=category_candidates,
                 fallback_url=first_source_url,
                 effective_time=earliest_time if earliest_time is not None else now,
@@ -797,14 +797,14 @@ class StoreExtractor:
         fallback_url: str,
         effective_time: datetime,
     ) -> EvidenceRecord:
-        """Aggregate store.country or store.category conservatively across accessible pages."""
+        """Aggregate country_code or category conservatively across accessible pages."""
         found = [c for c in candidates if c.status == EvidenceStatus.FOUND and c.value]
         unverified = [c for c in candidates if c.status == EvidenceStatus.UNVERIFIED]
 
         if found:
             distinct_values = {str(c.value).strip() for c in found}
             if len(distinct_values) > 1:
-                if field_name == "store.country":
+                if field_name == "country_code":
                     # Never silently resolve conflicting operating-country claims across pages
                     return EvidenceRecord(
                         field=field_name,
@@ -815,7 +815,7 @@ class StoreExtractor:
                         method=found[0].method,
                         confidence=0.50,
                     )
-                # For store.category, allow store-level JSON-LD/META (>= 0.90) to supersede
+                # For category, allow store-level JSON-LD/META (>= 0.90) to supersede
                 # lower-confidence product-level fallback, else stay UNVERIFIED.
                 max_conf = max(c.confidence for c in found)
                 top = [c for c in found if c.confidence == max_conf]
@@ -833,7 +833,7 @@ class StoreExtractor:
                     confidence=0.50,
                 )
 
-            if field_name == "store.country" and unverified:
+            if field_name == "country_code" and unverified:
                 # Preserve unresolved explicit page conflicts (JSON-LD/META/DOM UNVERIFIED)
                 # and never let a URL-only FOUND country override any UNVERIFIED conflict.
                 explicit_uv = [u for u in unverified if u.method != EvidenceMethod.URL]

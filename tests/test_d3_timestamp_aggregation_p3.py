@@ -185,15 +185,16 @@ def test_contact_social_extractor_earliest_timestamp_selected():
     extractor = ContactSocialExtractor()
     extracted = extractor.extract_from_crawl_records(records)
 
-    email_rec = extracted.get_record("contact.email")
+    email_rec = extracted.get_record("contact_email")
     assert email_rec is not None
     assert email_rec.value == "support@store.example.com"
     assert email_rec.observed_at == expected_dt
 
-    ig_rec = extracted.get_record("social.instagram")
+    ig_rec = extracted.get_social_record("instagram")
     assert ig_rec is not None
     assert ig_rec.value == "https://www.instagram.com/storebrand/"
     assert ig_rec.observed_at == expected_dt
+    assert extracted.get_social_link("instagram").url == "https://www.instagram.com/storebrand/"
 
 
 def test_mixed_valid_and_invalid_timestamps():
@@ -240,7 +241,7 @@ def test_mixed_valid_and_invalid_timestamps():
 
     # Contact
     contact = ContactSocialExtractor().extract_from_crawl_records(records)
-    assert contact.get_record("contact.email").observed_at == expected_dt
+    assert contact.get_record("contact_email").observed_at == expected_dt
 
 
 def test_all_missing_or_invalid_timestamps_safe_fallback():
@@ -276,7 +277,7 @@ def test_all_missing_or_invalid_timestamps_safe_fallback():
     before_contact = datetime.now(timezone.utc)
     contact = ContactSocialExtractor().extract_from_crawl_records(records)
     after_contact = datetime.now(timezone.utc)
-    assert before_contact <= contact.get_record("contact.email").observed_at <= after_contact
+    assert before_contact <= contact.get_record("contact_email").observed_at <= after_contact
 
 
 def test_timestamp_with_non_accessible_aggregation():
@@ -310,6 +311,6 @@ def test_timestamp_with_non_accessible_aggregation():
     assert store_name_rec.observed_at == expected_dt
 
     contact = ContactSocialExtractor().extract_from_crawl_records(records)
-    contact_email_rec = contact.get_record("contact.email")
+    contact_email_rec = contact.get_record("contact_email")
     assert contact_email_rec.status == EvidenceStatus.BLOCKED
     assert contact_email_rec.observed_at == expected_dt

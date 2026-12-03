@@ -120,16 +120,20 @@ def test_klaviyo_script_url_detection():
     # EvidenceRecord validation
     ev = res.evidence
     assert ev.status == EvidenceStatus.FOUND
-    assert ev.field == "technology.marketing_platform"
+    assert ev.field == "detected_technologies"
     assert ev.value == MARKETING_KLAVIYO
     assert ev.confidence == 0.75  # Conservative script-only confidence
     assert ev.source_url == "https://store.example.com"
     assert ev.method == EvidenceMethod.URL
 
-    # Granular per-platform evidence
-    klaviyo_rec = res.records["technology.klaviyo"]
-    assert klaviyo_rec.status == EvidenceStatus.FOUND
-    assert klaviyo_rec.value == MARKETING_KLAVIYO
+    # DB-compatible detected_technologies record
+    klaviyo_tech = res.get_technology(MARKETING_KLAVIYO)
+    assert klaviyo_tech is not None
+    assert klaviyo_tech.category == "marketing"
+    assert klaviyo_tech.name == MARKETING_KLAVIYO
+    assert klaviyo_tech.confidence == "medium"
+    assert klaviyo_tech.source_url == "https://store.example.com"
+    assert "klaviyo" in klaviyo_tech.evidence.lower()
 
     # Proving script is presence only, NOT proof of active usage
     assert res.active_usage_proved is False
@@ -159,8 +163,11 @@ def test_klaviyo_form_action_and_dom_detection():
     res = detector.detect_from_html(html, source_url="https://store.example.com/newsletter")
     assert res.is_found
     assert res.is_platform_detected(MARKETING_KLAVIYO)
-    assert res.records["technology.klaviyo"].status == EvidenceStatus.FOUND
-    assert res.records["technology.klaviyo"].confidence >= 0.80
+    klaviyo_tech = res.get_technology(MARKETING_KLAVIYO)
+    assert klaviyo_tech is not None
+    assert klaviyo_tech.category == "marketing"
+    assert klaviyo_tech.confidence == "high"
+    assert res.confidence_breakdown["Klaviyo"]["confidence"] >= 0.80
 
     indicator_names = [i.indicator_name for i in res.matched_indicators]
     assert "klaviyo_subscribe_action" in indicator_names
@@ -184,8 +191,9 @@ def test_klaviyo_script_plus_form_combined_confidence():
     """
     res = detector.detect_from_html(html, source_url="https://store.example.com")
     assert res.is_found
-    # Combined script + form evidence gives 0.85 confidence
-    assert res.records["technology.klaviyo"].confidence == 0.85
+    # Combined script + form evidence gives 0.85 confidence -> high tier
+    assert res.confidence_breakdown["Klaviyo"]["confidence"] == 0.85
+    assert res.get_technology(MARKETING_KLAVIYO).confidence == "high"
     assert res.active_usage_proved is False
 
 
@@ -215,6 +223,10 @@ def test_mailchimp_script_url_detection():
     assert res.evidence.value == MARKETING_MAILCHIMP
     assert res.evidence.confidence == 0.75
     assert res.active_usage_proved is False
+    mc_tech = res.get_technology(MARKETING_MAILCHIMP)
+    assert mc_tech is not None
+    assert mc_tech.category == "marketing"
+    assert mc_tech.confidence == "medium"
 
 
 def test_mailchimp_form_action_and_embed_markup():
@@ -238,8 +250,8 @@ def test_mailchimp_form_action_and_embed_markup():
     res = detector.detect_from_html(html, source_url="https://store.example.com")
     assert res.is_found
     assert res.is_platform_detected(MARKETING_MAILCHIMP)
-    assert res.records["technology.mailchimp"].status == EvidenceStatus.FOUND
-    assert res.records["technology.mailchimp"].confidence >= 0.80
+    assert res.confidence_breakdown["Mailchimp"]["confidence"] >= 0.80
+    assert res.get_technology(MARKETING_MAILCHIMP).confidence == "high"
 
     indicator_names = [i.indicator_name for i in res.matched_indicators]
     assert "mailchimp_subscribe_action" in indicator_names
@@ -270,9 +282,8 @@ def test_arbitrary_body_text_containing_names_is_not_detected():
     res = detector.detect_from_html(html, source_url="https://store.example.com/blog/comparison")
     assert not res.is_found
     assert len(res.detected_platforms) == 0
+    assert res.detected_technologies == []
     assert res.evidence.status == EvidenceStatus.NOT_OBSERVED
-    assert res.records["technology.klaviyo"].status == EvidenceStatus.NOT_OBSERVED
-    assert res.records["technology.mailchimp"].status == EvidenceStatus.NOT_OBSERVED
     assert len(res.matched_indicators) == 0
 
 
@@ -334,9 +345,9 @@ def test_both_platforms_detected_simultaneously():
     assert res.is_platform_detected(MARKETING_KLAVIYO)
     assert res.is_platform_detected(MARKETING_MAILCHIMP)
     assert len(res.detected_platforms) == 2
-
-    assert res.records["technology.klaviyo"].status == EvidenceStatus.FOUND
-    assert res.records["technology.mailchimp"].status == EvidenceStatus.FOUND
+    assert len(res.detected_technologies) == 2
+    assert res.get_technology(MARKETING_KLAVIYO) is not None
+    assert res.get_technology(MARKETING_MAILCHIMP) is not None
 
 
 # ============================================================================
@@ -356,7 +367,7 @@ def test_marketing_detector_preserves_non_accessible_states():
     )
     res_b = detector.detect_from_crawl_record(rec_blocked)
     assert res_b.evidence.status == EvidenceStatus.BLOCKED
-    assert res_b.records["technology.klaviyo"].status == EvidenceStatus.BLOCKED
+    assert res_b.detected_technologies == []
 
     # Bundle with mixed Blocked + Unavailable (Blocked > Unavailable)
     rec_unavail = CrawlRecord(
@@ -398,7 +409,7 @@ def test_marketing_detector_earliest_timestamp_propagation():
     res = detector.detect_from_crawl_records(records)
     assert res.is_found
     assert res.evidence.observed_at == expected_dt
-    assert res.records["technology.mailchimp"].observed_at == expected_dt
+    assert res.get_technology(MARKETING_MAILCHIMP) is not None
 
 
 # ============================================================================
@@ -406,7 +417,7 @@ def test_marketing_detector_earliest_timestamp_propagation():
 # ============================================================================
 
 def test_pipeline_integration_with_marketing_detection():
-    """Verify D3ExtractionPipeline.process_bundle() populates result.marketing and evidence_records."""
+    """Verify D3ExtractionPipeline.process_bundle() populates result.marketing and DB-compatible detected_technologies."""
     records = [
         CrawlRecord(
             canonical_url="https://nordic-goods.com",
@@ -444,19 +455,17 @@ def test_pipeline_integration_with_marketing_detection():
     assert result.marketing.is_found
     assert result.marketing.is_platform_detected(MARKETING_KLAVIYO)
 
-    # 2. EvidenceRecord collection contains marketing records
-    m_ev = result.get_evidence("technology.marketing_platform")
-    assert m_ev is not None
-    assert m_ev.status == EvidenceStatus.FOUND
-    assert m_ev.value == "Klaviyo"
+    # 2. DB-compatible detected_technologies records (no fake technology.klaviyo field key)
+    assert result.get_evidence("technology.klaviyo") is None
+    assert result.get_evidence("technology.marketing_platform") is None
+    klaviyo_tech = next((t for t in result.detected_technologies if t.name == "Klaviyo"), None)
+    assert klaviyo_tech is not None
+    assert klaviyo_tech.category == "marketing"
+    assert klaviyo_tech.confidence == "high"
+    assert klaviyo_tech.source_url == "https://nordic-goods.com"
 
-    klaviyo_ev = result.get_evidence("technology.klaviyo")
-    assert klaviyo_ev is not None
-    assert klaviyo_ev.status == EvidenceStatus.FOUND
-
-    # 3. Serialization to dict includes marketing fields
+    # 3. Serialization to dict includes DB-compatible detected_technologies
     d = result.to_dict()
-    assert "detected_marketing_platforms" in d
-    assert d["detected_marketing_platforms"] == ["Klaviyo"]
-    assert "marketing_confidence" in d
-    assert d["marketing_confidence"] > 0.0
+    assert "detected_technologies" in d
+    assert any(t["category"] == "marketing" and t["name"] == "Klaviyo" for t in d["detected_technologies"])
+    assert "detected_marketing_platforms" not in d

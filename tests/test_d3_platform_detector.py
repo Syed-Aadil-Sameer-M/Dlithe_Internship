@@ -49,7 +49,7 @@ def test_shopify_positive_detection():
     res = detect_ecommerce_platform(html, source_url="https://acme-fashion.com")
     ev = res.evidence
 
-    assert ev.field == "technology.ecommerce_platform"
+    assert ev.field == "platform"
     assert ev.value == PLATFORM_SHOPIFY
     assert ev.status == EvidenceStatus.FOUND
     assert ev.source_url == "https://acme-fashion.com"
@@ -86,7 +86,7 @@ def test_woocommerce_positive_detection():
     res = detect_ecommerce_platform(html, source_url="https://artisan-goods.com/shop")
     ev = res.evidence
 
-    assert ev.field == "technology.ecommerce_platform"
+    assert ev.field == "platform"
     assert ev.value == PLATFORM_WOOCOMMERCE
     assert ev.status == EvidenceStatus.FOUND
     assert ev.source_url == "https://artisan-goods.com/shop"
@@ -129,7 +129,7 @@ def test_magento_positive_detection():
     res = detect_ecommerce_platform(html, source_url="https://store.example.com/item-1")
     ev = res.evidence
 
-    assert ev.field == "technology.ecommerce_platform"
+    assert ev.field == "platform"
     assert ev.value == PLATFORM_MAGENTO
     assert ev.status == EvidenceStatus.FOUND
     assert ev.source_url == "https://store.example.com/item-1"
@@ -158,7 +158,7 @@ def test_no_platform_ordinary_html():
     res = detect_ecommerce_platform(html, source_url="https://myblog.dev")
     ev = res.evidence
 
-    assert ev.field == "technology.ecommerce_platform"
+    assert ev.field == "platform"
     assert ev.value is None
     assert ev.status == EvidenceStatus.NOT_OBSERVED
     assert ev.confidence == 1.0
@@ -179,7 +179,7 @@ def test_weak_evidence_results_in_unverified():
     res = detect_ecommerce_platform(html, source_url="https://generic-cart.com")
     ev = res.evidence
 
-    assert ev.field == "technology.ecommerce_platform"
+    assert ev.field == "platform"
     assert ev.value == PLATFORM_SHOPIFY
     # Must be UNVERIFIED due to insufficient/weak evidence
     assert ev.status == EvidenceStatus.UNVERIFIED

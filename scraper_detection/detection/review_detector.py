@@ -26,9 +26,11 @@ from typing import Any, Iterable, Sequence
 from bs4 import BeautifulSoup
 
 from scraper_detection.schemas.evidence import (
+    DetectedTechnologyRecord,
     EvidenceMethod,
     EvidenceRecord,
     EvidenceStatus,
+    confidence_to_tier,
     map_access_state,
     parse_iso_timestamp,
 )
@@ -44,6 +46,9 @@ ALL_REVIEW_PLATFORMS = (
     REVIEW_STAMPED,
     REVIEW_JUDGEME,
 )
+
+DETECTOR_VERSION = "1.0"
+RULE_VERSION = "1.0"
 
 
 @dataclass(frozen=True)
@@ -70,6 +75,7 @@ class ReviewFingerprintIndicator:
     strength: str
     method: EvidenceMethod
     source_url: str = ""
+    observed_at: datetime | None = None
     active_usage_proved: bool = False  # Client-side markers do not prove active campaign usage
 
 
@@ -215,14 +221,27 @@ class ReviewDetectionResult:
     matched_indicators: list[ReviewFingerprintIndicator] = field(default_factory=list)
     confidence_breakdown: dict[str, Any] = field(default_factory=dict)
     records: dict[str, EvidenceRecord] = field(default_factory=dict)
+    detected_technologies: list[DetectedTechnologyRecord] = field(default_factory=list)
     active_usage_proved: bool = False
     evidence_qualification: str = ""
+    raw_indicators: list[ReviewFingerprintIndicator] = field(default_factory=list)
+    detector_version: str = DETECTOR_VERSION
+    rule_version: str = RULE_VERSION
 
     def to_evidence(self) -> EvidenceRecord:
         return self.evidence
 
     def to_evidence_list(self) -> list[EvidenceRecord]:
         return list(self.records.values())
+
+    def to_detected_technologies(self) -> list[DetectedTechnologyRecord]:
+        return list(self.detected_technologies)
+
+    def get_technology(self, platform_name: str) -> DetectedTechnologyRecord | None:
+        for tech in self.detected_technologies:
+            if tech.name.lower() == platform_name.lower():
+                return tech
+        return None
 
     @property
     def is_found(self) -> bool:
@@ -262,12 +281,14 @@ class ReviewAppDetector:
             raw_html=html or "",
             extra_script_urls=script_urls,
             source_url=source_url,
+            observed_at=observed_at,
         )
 
         return self._evaluate_review_scores(
             matched_indicators=matched,
             source_url=source_url,
             observed_at=observed_at,
+            raw_indicators=matched,
         )
 
     def detect_from_crawl_record(self, record: Any) -> ReviewDetectionResult:
@@ -346,7 +367,9 @@ class ReviewAppDetector:
             res = self.detect_from_crawl_record(rec)
             if not best_source_url and res.evidence.source_url:
                 best_source_url = res.evidence.source_url
-            if res.matched_indicators:
+            if res.raw_indicators:
+                all_matched_indicators.extend(res.raw_indicators)
+            elif res.matched_indicators:
                 all_matched_indicators.extend(res.matched_indicators)
 
         effective_time = earliest_time if earliest_time is not None else now
@@ -363,19 +386,39 @@ class ReviewAppDetector:
                 f"Pages inaccessible ({aggregate_status.value})",
             )
 
-        # Deduplicate indicators
+        # Preserve every per-page observation (distinct source_url / signal / value)
+        raw_seen_keys: set[tuple[str, str, str, str, str]] = set()
+        raw_indicators: list[ReviewFingerprintIndicator] = []
+        # Deduplicate indicators for scoring stability
         seen_keys: set[tuple[str, str, str]] = set()
         deduped: list[ReviewFingerprintIndicator] = []
         for ind in all_matched_indicators:
+            raw_key = (
+                ind.platform,
+                ind.source_url,
+                ind.signal_type,
+                ind.indicator_name,
+                ind.matched_value,
+            )
+            if raw_key not in raw_seen_keys:
+                raw_seen_keys.add(raw_key)
+                raw_indicators.append(ind)
+
             key = (ind.platform, ind.indicator_name, ind.matched_value)
             if key not in seen_keys:
                 seen_keys.add(key)
                 deduped.append(ind)
 
+        matched_source_url = next(
+            (ind.source_url for ind in raw_indicators if ind.source_url),
+            best_source_url,
+        )
+
         return self._evaluate_review_scores(
             matched_indicators=deduped,
-            source_url=best_source_url,
+            source_url=matched_source_url,
             observed_at=effective_time,
+            raw_indicators=raw_indicators,
         )
 
     def detect_from_crawl_bundle(self, crawl_bundle: Any) -> ReviewDetectionResult:
@@ -391,6 +434,7 @@ class ReviewAppDetector:
         raw_html: str,
         extra_script_urls: Sequence[str] | None = None,
         source_url: str = "",
+        observed_at: datetime | None = None,
     ) -> list[ReviewFingerprintIndicator]:
         """Inspect HTML, scripts, attributes against review fingerprint rules."""
         matched: list[ReviewFingerprintIndicator] = []
@@ -432,6 +476,7 @@ class ReviewAppDetector:
                     strength=rule.strength,
                     method=rule.method,
                     source_url=source_url,
+                    observed_at=observed_at,
                     active_usage_proved=False,
                 )
             )
@@ -463,33 +508,35 @@ class ReviewAppDetector:
         matched_indicators: list[ReviewFingerprintIndicator],
         source_url: str,
         observed_at: datetime,
+        raw_indicators: list[ReviewFingerprintIndicator] | None = None,
     ) -> ReviewDetectionResult:
         """Evaluate matched indicators for review apps and construct evidence-qualified records."""
+        effective_raw = raw_indicators if raw_indicators is not None else matched_indicators
         by_platform: dict[str, list[ReviewFingerprintIndicator]] = {
+            p: [] for p in ALL_REVIEW_PLATFORMS
+        }
+        raw_by_platform: dict[str, list[ReviewFingerprintIndicator]] = {
             p: [] for p in ALL_REVIEW_PLATFORMS
         }
         for ind in matched_indicators:
             if ind.platform in by_platform:
                 by_platform[ind.platform].append(ind)
+        for ind in effective_raw:
+            if ind.platform in raw_by_platform:
+                raw_by_platform[ind.platform].append(ind)
 
         detected_platforms: list[str] = []
         unverified_platforms: list[str] = []
         confidence_breakdown: dict[str, Any] = {}
-        records_map: dict[str, EvidenceRecord] = {}
+        detected_technologies: list[DetectedTechnologyRecord] = []
         best_conf = 0.0
         best_method = EvidenceMethod.DOM
 
         for platform_name in ALL_REVIEW_PLATFORMS:
             inds = by_platform[platform_name]
-            field_name_clean = platform_name.lower().replace(".", "")
-            field_key = f"technology.{field_name_clean}"
+            raw_inds = raw_by_platform[platform_name] or inds
 
             if not inds:
-                records_map[field_key] = EvidenceRecord(
-                    field=field_key, value=None, status=EvidenceStatus.NOT_OBSERVED,
-                    source_url=source_url, observed_at=observed_at,
-                    method=EvidenceMethod.DOM, confidence=1.0,
-                )
                 confidence_breakdown[platform_name] = {
                     "detected": False, "confidence": 0.0, "indicators_count": 0,
                     "active_usage_proved": False, "qualification": "Not observed on analyzed pages",
@@ -532,8 +579,25 @@ class ReviewAppDetector:
                 method = inds[0].method
                 status = EvidenceStatus.UNVERIFIED
 
+            platform_source_urls = list(
+                dict.fromkeys(i.source_url for i in raw_inds if i.source_url)
+            )
+            tech_source_url = platform_source_urls[0] if platform_source_urls else source_url
+
             if status == EvidenceStatus.FOUND:
                 detected_platforms.append(platform_name)
+                tech_evidence = "; ".join(
+                    f"{i.signal_type}:{i.indicator_name}={i.matched_value}" for i in inds
+                )[:500]
+                detected_technologies.append(
+                    DetectedTechnologyRecord(
+                        category="review",
+                        name=platform_name,
+                        confidence=confidence_to_tier(conf),
+                        evidence=tech_evidence or qualification,
+                        source_url=tech_source_url,
+                    )
+                )
             else:
                 unverified_platforms.append(platform_name)
 
@@ -541,15 +605,6 @@ class ReviewAppDetector:
                 best_conf = conf
                 best_method = method
 
-            records_map[field_key] = EvidenceRecord(
-                field=field_key,
-                value=platform_name if status == EvidenceStatus.FOUND else None,
-                status=status,
-                source_url=inds[0].source_url or source_url,
-                observed_at=observed_at,
-                method=method,
-                confidence=conf,
-            )
             confidence_breakdown[platform_name] = {
                 "detected": status == EvidenceStatus.FOUND,
                 "confidence": conf,
@@ -557,6 +612,8 @@ class ReviewAppDetector:
                 "indicators": [i.indicator_name for i in inds],
                 "active_usage_proved": False,
                 "qualification": qualification,
+                "source_url": tech_source_url,
+                "source_urls": platform_source_urls,
             }
 
         if detected_platforms:
@@ -579,7 +636,7 @@ class ReviewAppDetector:
             qualification_str = "No public review app markers observed on analyzed pages"
 
         summary = EvidenceRecord(
-            field="technology.review_app",
+            field="detected_technologies",
             value=primary_val,
             status=primary_status,
             source_url=source_url,
@@ -587,7 +644,6 @@ class ReviewAppDetector:
             method=primary_method,
             confidence=primary_conf,
         )
-        records_map["technology.review_app"] = summary
 
         return ReviewDetectionResult(
             evidence=summary,
@@ -595,9 +651,13 @@ class ReviewAppDetector:
             unverified_platforms=unverified_platforms,
             matched_indicators=matched_indicators,
             confidence_breakdown=confidence_breakdown,
-            records=records_map,
+            records={},
+            detected_technologies=detected_technologies,
             active_usage_proved=False,
             evidence_qualification=qualification_str,
+            raw_indicators=list(effective_raw),
+            detector_version=DETECTOR_VERSION,
+            rule_version=RULE_VERSION,
         )
 
     def _build_status_result(
@@ -608,28 +668,28 @@ class ReviewAppDetector:
         qualification: str,
     ) -> ReviewDetectionResult:
         """Construct a clean, schema-adhering result for empty or non-accessible states."""
-        records = {
-            "technology.review_app": EvidenceRecord(
-                field="technology.review_app", value=None, status=status,
-                source_url=source_url, observed_at=observed_at, method=EvidenceMethod.DOM, confidence=1.0,
-            ),
-        }
-        for p in ALL_REVIEW_PLATFORMS:
-            key = f"technology.{p.lower().replace('.', '')}"
-            records[key] = EvidenceRecord(
-                field=key, value=None, status=status,
-                source_url=source_url, observed_at=observed_at, method=EvidenceMethod.DOM, confidence=1.0,
-            )
-
+        summary = EvidenceRecord(
+            field="detected_technologies",
+            value=None,
+            status=status,
+            source_url=source_url,
+            observed_at=observed_at,
+            method=EvidenceMethod.DOM,
+            confidence=1.0,
+        )
         return ReviewDetectionResult(
-            evidence=records["technology.review_app"],
+            evidence=summary,
             detected_platforms=[],
             unverified_platforms=[],
             matched_indicators=[],
             confidence_breakdown={"status": status.value},
-            records=records,
+            records={},
+            detected_technologies=[],
             active_usage_proved=False,
             evidence_qualification=qualification,
+            raw_indicators=[],
+            detector_version=DETECTOR_VERSION,
+            rule_version=RULE_VERSION,
         )
 
     @staticmethod

@@ -96,6 +96,65 @@ def parse_iso_timestamp(ts: Any) -> datetime | None:
     return None
 
 
+def confidence_to_tier(confidence: float) -> str:
+    """Map numeric confidence (0.0-1.0) to DB tier ('high', 'medium', 'low')."""
+    if confidence >= 0.80:
+        return "high"
+    if confidence >= 0.65:
+        return "medium"
+    return "low"
+
+
+def status_to_db_value(status: EvidenceStatus | str | None) -> str:
+    """Convert EvidenceStatus to lowercase DB CHECK-constraint string."""
+    if status is None:
+        return "not_observed"
+    raw = status.value if isinstance(status, Enum) else str(status)
+    return raw.strip().lower().replace(" ", "_")
+
+
+@dataclass(frozen=True)
+class DetectedTechnologyRecord:
+    """DB-compatible detected technology record matching `detected_technologies` table."""
+
+    category: str
+    name: str
+    confidence: str
+    evidence: str
+    source_url: str
+
+    def __post_init__(self) -> None:
+        if self.confidence not in ("high", "medium", "low"):
+            raise ValueError("confidence must be 'high', 'medium', or 'low'")
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "category": self.category,
+            "name": self.name,
+            "confidence": self.confidence,
+            "evidence": self.evidence,
+            "source_url": self.source_url,
+        }
+
+
+@dataclass(frozen=True)
+class SocialLinkRecord:
+    """DB-compatible social profile record matching `social_links` table."""
+
+    platform: str
+    url: str
+    follower_count: int | None
+    source_url: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "platform": self.platform,
+            "url": self.url,
+            "follower_count": self.follower_count,
+            "source_url": self.source_url,
+        }
+
+
 
 
 # Sample evidence records for testing the contract

@@ -2,10 +2,13 @@
 
 Maps dynamic DOM and browser inspection signals from D2 CrawlRecord.observation_metadata
 into canonical EvidenceRecords for:
-- signup.email
-- signup.sms
+- has_email_popup
+- has_sms_optin
+- has_discount_offer
+- discount_text_sample
+
+Internal-only signals (not emitted as DB fields):
 - signup.popup
-- promotion.discount_offer
 - promotion.discount_code (when supported by actual evidence)
 
 Strictly adheres to the EvidenceRecord contract:
@@ -35,10 +38,14 @@ from scraper_detection.schemas.evidence import (
 )
 
 SUPPORTED_OBSERVATION_FIELDS: tuple[str, ...] = (
-    "signup.email",
-    "signup.sms",
+    "has_email_popup",
+    "has_sms_optin",
+    "has_discount_offer",
+    "discount_text_sample",
+)
+
+INTERNAL_OBSERVATION_FIELDS: tuple[str, ...] = (
     "signup.popup",
-    "promotion.discount_offer",
     "promotion.discount_code",
 )
 
@@ -165,34 +172,55 @@ class ExtractedObservations:
     """Represents mapped dynamic DOM observation signals adhering to EvidenceRecord contract."""
 
     records: dict[str, EvidenceRecord] = field(default_factory=dict)
+    internal_records: dict[str, EvidenceRecord] = field(default_factory=dict)
 
     @property
     def email_signup_observed(self) -> bool:
-        rec = self.records.get("signup.email")
+        rec = self.records.get("has_email_popup")
         return bool(rec and rec.status == EvidenceStatus.FOUND)
+
+    @property
+    def has_email_popup(self) -> bool:
+        return self.email_signup_observed
 
     @property
     def sms_signup_observed(self) -> bool:
-        rec = self.records.get("signup.sms")
+        rec = self.records.get("has_sms_optin")
         return bool(rec and rec.status == EvidenceStatus.FOUND)
+
+    @property
+    def has_sms_optin(self) -> bool:
+        return self.sms_signup_observed
 
     @property
     def popup_signup_observed(self) -> bool:
-        rec = self.records.get("signup.popup")
+        rec = self.internal_records.get("signup.popup")
         return bool(rec and rec.status == EvidenceStatus.FOUND)
 
     @property
-    def discount_offer(self) -> str | None:
-        rec = self.records.get("promotion.discount_offer")
+    def has_discount_offer(self) -> bool:
+        rec = self.records.get("has_discount_offer")
+        return bool(rec and rec.status == EvidenceStatus.FOUND)
+
+    @property
+    def discount_text_sample(self) -> str | None:
+        rec = self.records.get("discount_text_sample")
         return rec.value if rec and rec.status == EvidenceStatus.FOUND else None
 
     @property
+    def discount_offer(self) -> str | None:
+        return self.discount_text_sample
+
+    @property
     def discount_code(self) -> str | None:
-        rec = self.records.get("promotion.discount_code")
+        rec = self.internal_records.get("promotion.discount_code")
         return rec.value if rec and rec.status == EvidenceStatus.FOUND else None
 
     def get_record(self, field_name: str) -> EvidenceRecord | None:
         return self.records.get(field_name)
+
+    def get_internal_record(self, field_name: str) -> EvidenceRecord | None:
+        return self.internal_records.get(field_name)
 
     def to_evidence_list(self) -> list[EvidenceRecord]:
         return list(self.records.values())
@@ -255,43 +283,46 @@ class ObservationExtractor:
                     modal_state = "unknown"
 
         records_map: dict[str, EvidenceRecord] = {}
+        internal_map: dict[str, EvidenceRecord] = {}
 
         # ---------------------------------------------------------------------
-        # 1. Map signup.email (uses newsletter_form, email_input, actions, labels)
+        # 1. Map has_email_popup (uses newsletter_form, email_input, actions, labels)
         # ---------------------------------------------------------------------
-        records_map["signup.email"] = self._map_email_signup(
+        records_map["has_email_popup"] = self._map_email_signup(
             nl_state, email_state, actions, labels, source_url, observed_at
         )
 
         # ---------------------------------------------------------------------
-        # 2. Map signup.sms (uses phone_input, actions, labels)
+        # 2. Map has_sms_optin (uses phone_input, actions, labels)
         # ---------------------------------------------------------------------
-        records_map["signup.sms"] = self._map_sms_signup(
+        records_map["has_sms_optin"] = self._map_sms_signup(
             phone_state, actions, labels, source_url, observed_at
         )
 
         # ---------------------------------------------------------------------
-        # 3. Map signup.popup (uses promotional_popup, dialog_modal, relevant extra_signals)
+        # 3. Internal popup signal (kept internal; not merged into has_email_popup)
         # ---------------------------------------------------------------------
-        records_map["signup.popup"] = self._map_signup_popup(
+        internal_map["signup.popup"] = self._map_signup_popup(
             popup_state, modal_state, cookie_state, actions, labels, extra, source_url, observed_at
         )
 
         # ---------------------------------------------------------------------
-        # 4. Map promotion.discount_offer (popup + relevant extra_signals + visible evidence)
+        # 4. Map has_discount_offer and discount_text_sample
         # ---------------------------------------------------------------------
-        records_map["promotion.discount_offer"] = self._map_discount_offer(
+        offer_rec, sample_rec = self._map_discount_offer_and_sample(
             popup_state, modal_state, labels, extra, visible_evidence, source_url, observed_at
         )
+        records_map["has_discount_offer"] = offer_rec
+        records_map["discount_text_sample"] = sample_rec
 
         # ---------------------------------------------------------------------
-        # 5. Map promotion.discount_code
+        # 5. Internal promotion.discount_code (not emitted as DB field)
         # ---------------------------------------------------------------------
-        records_map["promotion.discount_code"] = self._map_discount_code(
+        internal_map["promotion.discount_code"] = self._map_discount_code(
             popup_state, labels, extra, visible_evidence, source_url, observed_at
         )
 
-        return ExtractedObservations(records=records_map)
+        return ExtractedObservations(records=records_map, internal_records=internal_map)
 
     def extract_from_crawl_record(self, record: Any) -> ExtractedObservations:
         """Extract observations from a D2 CrawlRecord object, dict, or duck-type."""
@@ -414,17 +445,39 @@ class ObservationExtractor:
             )
 
         # Aggregate across accessible results without losing positive evidence
-        combined_records: dict[str, EvidenceRecord] = {}
+        combined_records = self._aggregate_field_group(
+            SUPPORTED_OBSERVATION_FIELDS,
+            [res.records for res in accessible_results],
+            best_source_url,
+            effective_time,
+        )
+        combined_internal = self._aggregate_field_group(
+            INTERNAL_OBSERVATION_FIELDS,
+            [res.internal_records for res in accessible_results],
+            best_source_url,
+            effective_time,
+        )
 
-        for field_name in SUPPORTED_OBSERVATION_FIELDS:
+        return ExtractedObservations(records=combined_records, internal_records=combined_internal)
+
+    def _aggregate_field_group(
+        self,
+        field_names: Sequence[str],
+        result_maps: Sequence[dict[str, EvidenceRecord]],
+        best_source_url: str,
+        effective_time: datetime,
+    ) -> dict[str, EvidenceRecord]:
+        """Aggregate a group of EvidenceRecord fields across accessible pages."""
+        combined: dict[str, EvidenceRecord] = {}
+        for field_name in field_names:
             candidates: list[EvidenceRecord] = [
-                res.records[field_name]
-                for res in accessible_results
-                if field_name in res.records
+                rmap[field_name]
+                for rmap in result_maps
+                if field_name in rmap
             ]
 
             if not candidates:
-                combined_records[field_name] = EvidenceRecord(
+                combined[field_name] = EvidenceRecord(
                     field=field_name,
                     value=None,
                     status=EvidenceStatus.NOT_OBSERVED,
@@ -435,8 +488,6 @@ class ObservationExtractor:
                 )
                 continue
 
-            # Prioritization for merging:
-            # 1. FOUND candidate (prefer highest confidence / earliest observation)
             found_candidates = [c for c in candidates if c.status == EvidenceStatus.FOUND]
             if found_candidates:
                 best = found_candidates[0]
@@ -445,7 +496,7 @@ class ObservationExtractor:
                         best = c
                     elif c.confidence == best.confidence and c.observed_at < best.observed_at:
                         best = c
-                combined_records[field_name] = EvidenceRecord(
+                combined[field_name] = EvidenceRecord(
                     field=field_name,
                     value=best.value,
                     status=EvidenceStatus.FOUND,
@@ -456,7 +507,6 @@ class ObservationExtractor:
                 )
                 continue
 
-            # 2. UNVERIFIED candidate (takes precedence over NOT_OBSERVED when signals were ambiguous/unknown)
             unverified_candidates = [
                 c for c in candidates if c.status == EvidenceStatus.UNVERIFIED
             ]
@@ -465,7 +515,7 @@ class ObservationExtractor:
                 for c in unverified_candidates[1:]:
                     if c.value is not None and best.value is None:
                         best = c
-                combined_records[field_name] = EvidenceRecord(
+                combined[field_name] = EvidenceRecord(
                     field=field_name,
                     value=best.value,
                     status=EvidenceStatus.UNVERIFIED,
@@ -476,9 +526,8 @@ class ObservationExtractor:
                 )
                 continue
 
-            # 3. NOT_OBSERVED candidate
             first = candidates[0]
-            combined_records[field_name] = EvidenceRecord(
+            combined[field_name] = EvidenceRecord(
                 field=field_name,
                 value=None,
                 status=EvidenceStatus.NOT_OBSERVED,
@@ -487,8 +536,7 @@ class ObservationExtractor:
                 method=first.method,
                 confidence=1.0,
             )
-
-        return ExtractedObservations(records=combined_records)
+        return combined
 
     def extract_from_crawl_bundle(self, crawl_bundle: Any) -> ExtractedObservations:
         """Extract observations from a D2 CrawlBundle object or dict."""
@@ -612,13 +660,13 @@ class ObservationExtractor:
         source_url: str,
         observed_at: datetime,
     ) -> EvidenceRecord:
-        """Map newsletter_form, email_input, and action/label context to signup.email."""
+        """Map newsletter_form, email_input, and action/label context to has_email_popup."""
         combined_text = " ".join(actions + labels)
         has_newsletter_context = bool(NEWSLETTER_KEYWORDS.search(combined_text))
 
         if nl_state == "observed":
             return EvidenceRecord(
-                field="signup.email",
+                field="has_email_popup",
                 value="Newsletter subscription form observed",
                 status=EvidenceStatus.FOUND,
                 source_url=source_url,
@@ -630,7 +678,7 @@ class ObservationExtractor:
         if email_state == "observed":
             if has_newsletter_context:
                 return EvidenceRecord(
-                    field="signup.email",
+                    field="has_email_popup",
                     value="Email signup input with subscription context observed",
                     status=EvidenceStatus.FOUND,
                     source_url=source_url,
@@ -640,7 +688,7 @@ class ObservationExtractor:
                 )
             # Generic email input without newsletter / subscription context
             return EvidenceRecord(
-                field="signup.email",
+                field="has_email_popup",
                 value="Email input observed (newsletter subscription unverified)",
                 status=EvidenceStatus.UNVERIFIED,
                 source_url=source_url,
@@ -651,7 +699,7 @@ class ObservationExtractor:
 
         if nl_state == "unknown" or email_state == "unknown":
             return EvidenceRecord(
-                field="signup.email",
+                field="has_email_popup",
                 value=None,
                 status=EvidenceStatus.UNVERIFIED,
                 source_url=source_url,
@@ -661,7 +709,7 @@ class ObservationExtractor:
             )
 
         return EvidenceRecord(
-            field="signup.email",
+            field="has_email_popup",
             value=None,
             status=EvidenceStatus.NOT_OBSERVED,
             source_url=source_url,
@@ -678,7 +726,7 @@ class ObservationExtractor:
         source_url: str,
         observed_at: datetime,
     ) -> EvidenceRecord:
-        """Map phone_input and explicit SMS opt-in/consent signals to signup.sms."""
+        """Map phone_input and explicit SMS opt-in/consent signals to has_sms_optin."""
         sms_match = None
         for item in actions + labels:
             if SMS_NEGATION_REGEX.search(item):
@@ -691,7 +739,7 @@ class ObservationExtractor:
         if sms_match:
             matched_phrase = sms_match.group(0).strip()
             return EvidenceRecord(
-                field="signup.sms",
+                field="has_sms_optin",
                 value=f"SMS opt-in observed ({matched_phrase})",
                 status=EvidenceStatus.FOUND,
                 source_url=source_url,
@@ -703,7 +751,7 @@ class ObservationExtractor:
         if phone_state == "observed":
             # Generic phone input without explicit SMS marketing / consent evidence
             return EvidenceRecord(
-                field="signup.sms",
+                field="has_sms_optin",
                 value="Phone input observed (SMS marketing opt-in not verified)",
                 status=EvidenceStatus.UNVERIFIED,
                 source_url=source_url,
@@ -714,7 +762,7 @@ class ObservationExtractor:
 
         if phone_state == "unknown":
             return EvidenceRecord(
-                field="signup.sms",
+                field="has_sms_optin",
                 value=None,
                 status=EvidenceStatus.UNVERIFIED,
                 source_url=source_url,
@@ -724,7 +772,7 @@ class ObservationExtractor:
             )
 
         return EvidenceRecord(
-            field="signup.sms",
+            field="has_sms_optin",
             value=None,
             status=EvidenceStatus.NOT_OBSERVED,
             source_url=source_url,
@@ -819,7 +867,7 @@ class ObservationExtractor:
             confidence=1.0,
         )
 
-    def _map_discount_offer(
+    def _map_discount_offer_and_sample(
         self,
         popup_state: str,
         modal_state: str,
@@ -828,8 +876,8 @@ class ObservationExtractor:
         visible_evidence: list[str],
         source_url: str,
         observed_at: datetime,
-    ) -> EvidenceRecord:
-        """Map visible discount/offer evidence to promotion.discount_offer.
+    ) -> tuple[EvidenceRecord, EvidenceRecord]:
+        """Map visible discount/offer evidence to has_discount_offer and discount_text_sample.
 
         A promotional popup alone does NOT prove a specific discount amount, offer
         validity, or eligibility. Only emit FOUND when actual observable discount/offer
@@ -844,49 +892,93 @@ class ObservationExtractor:
         for text in dom_candidates:
             offer_val = self._extract_offer_snippet(text)
             if offer_val:
-                return EvidenceRecord(
-                    field="promotion.discount_offer",
-                    value=offer_val,
-                    status=EvidenceStatus.FOUND,
-                    source_url=source_url,
-                    observed_at=observed_at,
-                    method=EvidenceMethod.DOM,
-                    confidence=0.85,
+                return (
+                    EvidenceRecord(
+                        field="has_discount_offer",
+                        value="Discount offer observed",
+                        status=EvidenceStatus.FOUND,
+                        source_url=source_url,
+                        observed_at=observed_at,
+                        method=EvidenceMethod.DOM,
+                        confidence=0.85,
+                    ),
+                    EvidenceRecord(
+                        field="discount_text_sample",
+                        value=offer_val,
+                        status=EvidenceStatus.FOUND,
+                        source_url=source_url,
+                        observed_at=observed_at,
+                        method=EvidenceMethod.DOM,
+                        confidence=0.85,
+                    ),
                 )
 
         for text in visible_evidence:
             offer_val = self._extract_offer_snippet(text)
             if offer_val:
-                return EvidenceRecord(
-                    field="promotion.discount_offer",
-                    value=offer_val,
-                    status=EvidenceStatus.FOUND,
-                    source_url=source_url,
-                    observed_at=observed_at,
-                    method=EvidenceMethod.REGEX,
-                    confidence=0.80,
+                return (
+                    EvidenceRecord(
+                        field="has_discount_offer",
+                        value="Discount offer observed",
+                        status=EvidenceStatus.FOUND,
+                        source_url=source_url,
+                        observed_at=observed_at,
+                        method=EvidenceMethod.REGEX,
+                        confidence=0.80,
+                    ),
+                    EvidenceRecord(
+                        field="discount_text_sample",
+                        value=offer_val,
+                        status=EvidenceStatus.FOUND,
+                        source_url=source_url,
+                        observed_at=observed_at,
+                        method=EvidenceMethod.REGEX,
+                        confidence=0.80,
+                    ),
                 )
 
         # Promotional popup observed or UNKNOWN without readable discount terms -> UNVERIFIED (value=None)
         if popup_state in ("observed", "unknown") or modal_state == "unknown":
-            return EvidenceRecord(
-                field="promotion.discount_offer",
+            return (
+                EvidenceRecord(
+                    field="has_discount_offer",
+                    value=None,
+                    status=EvidenceStatus.UNVERIFIED,
+                    source_url=source_url,
+                    observed_at=observed_at,
+                    method=EvidenceMethod.DOM,
+                    confidence=0.50,
+                ),
+                EvidenceRecord(
+                    field="discount_text_sample",
+                    value=None,
+                    status=EvidenceStatus.UNVERIFIED,
+                    source_url=source_url,
+                    observed_at=observed_at,
+                    method=EvidenceMethod.DOM,
+                    confidence=0.50,
+                ),
+            )
+
+        return (
+            EvidenceRecord(
+                field="has_discount_offer",
                 value=None,
-                status=EvidenceStatus.UNVERIFIED,
+                status=EvidenceStatus.NOT_OBSERVED,
                 source_url=source_url,
                 observed_at=observed_at,
                 method=EvidenceMethod.DOM,
-                confidence=0.50,
-            )
-
-        return EvidenceRecord(
-            field="promotion.discount_offer",
-            value=None,
-            status=EvidenceStatus.NOT_OBSERVED,
-            source_url=source_url,
-            observed_at=observed_at,
-            method=EvidenceMethod.DOM,
-            confidence=1.0,
+                confidence=1.0,
+            ),
+            EvidenceRecord(
+                field="discount_text_sample",
+                value=None,
+                status=EvidenceStatus.NOT_OBSERVED,
+                source_url=source_url,
+                observed_at=observed_at,
+                method=EvidenceMethod.DOM,
+                confidence=1.0,
+            ),
         )
 
     def _map_discount_code(
@@ -1013,6 +1105,7 @@ class ObservationExtractor:
         observed_at: datetime,
     ) -> ExtractedObservations:
         """Build a clean result set for non-accessible, empty, or unobserved states."""
+        conf = 1.0 if status in (EvidenceStatus.NOT_OBSERVED, EvidenceStatus.BLOCKED, EvidenceStatus.UNAVAILABLE, EvidenceStatus.ERROR) else 0.50
         records: dict[str, EvidenceRecord] = {}
         for fld in SUPPORTED_OBSERVATION_FIELDS:
             records[fld] = EvidenceRecord(
@@ -1022,9 +1115,20 @@ class ObservationExtractor:
                 source_url=source_url,
                 observed_at=observed_at,
                 method=EvidenceMethod.DOM,
-                confidence=1.0 if status in (EvidenceStatus.NOT_OBSERVED, EvidenceStatus.BLOCKED, EvidenceStatus.UNAVAILABLE, EvidenceStatus.ERROR) else 0.50,
+                confidence=conf,
             )
-        return ExtractedObservations(records=records)
+        internal_records: dict[str, EvidenceRecord] = {}
+        for fld in INTERNAL_OBSERVATION_FIELDS:
+            internal_records[fld] = EvidenceRecord(
+                field=fld,
+                value=None,
+                status=status,
+                source_url=source_url,
+                observed_at=observed_at,
+                method=EvidenceMethod.DOM,
+                confidence=conf,
+            )
+        return ExtractedObservations(records=records, internal_records=internal_records)
 
 
 def extract_observation_signals(crawl_bundle: Any) -> ExtractedObservations:

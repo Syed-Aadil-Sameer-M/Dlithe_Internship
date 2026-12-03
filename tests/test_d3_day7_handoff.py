@@ -153,7 +153,7 @@ def test_shopify_reference_store_handoff():
     assert result.platform.platform == "Shopify"
     assert result.platform.evidence.status == EvidenceStatus.FOUND
     assert result.platform.evidence.confidence >= 0.90
-    assert result.platform.evidence.field == "technology.ecommerce_platform"
+    assert result.platform.evidence.field == "platform"
 
     # 3. Store name & about story
     store_name_rec = result.get_evidence("store.name")
@@ -167,24 +167,26 @@ def test_shopify_reference_store_handoff():
     assert "sustainable knitwear" in about_rec.value.lower()
 
     # 4. Contacts & Socials
-    email_rec = result.get_evidence("contact.email")
+    email_rec = result.get_evidence("contact_email")
     assert email_rec is not None
     assert email_rec.status == EvidenceStatus.FOUND
     assert email_rec.value == "concierge@aurora-atelier.com"
 
-    phone_rec = result.get_evidence("contact.phone")
+    phone_rec = result.get_evidence("contact_phone")
     assert phone_rec is not None
     assert phone_rec.status == EvidenceStatus.FOUND
     assert "800" in phone_rec.value and "456" in phone_rec.value
 
-    ig_rec = result.get_evidence("social.instagram")
+    ig_rec = result.contact_social.get_social_record("instagram")
     assert ig_rec is not None
     assert ig_rec.status == EvidenceStatus.FOUND
     assert "instagram.com/aurora_atelier" in ig_rec.value
+    assert any(s.platform == "instagram" and "instagram.com/aurora_atelier" in s.url for s in result.social_links)
 
-    fb_rec = result.get_evidence("social.facebook")
+    fb_rec = result.contact_social.get_social_record("facebook")
     assert fb_rec is not None
     assert fb_rec.status == EvidenceStatus.FOUND
+    assert any(s.platform == "facebook" for s in result.social_links)
 
     # 5. Products (via JSON-LD)
     assert len(result.products) >= 1
@@ -256,10 +258,10 @@ def test_woocommerce_reference_store_handoff():
     assert "single-origin botanicals" in result.get_evidence("store.about_text").value
 
     # 3. Contacts & Socials
-    assert result.get_evidence("contact.email").value == "care@spicewoodorganics.in"
-    assert "98765" in result.get_evidence("contact.phone").value
-    assert "instagram.com/spicewood_organics" in result.get_evidence("social.instagram").value
-    assert "youtube.com/@spicewoodorganics" in result.get_evidence("social.youtube").value
+    assert result.get_evidence("contact_email").value == "care@spicewoodorganics.in"
+    assert "98765" in result.get_evidence("contact_phone").value
+    assert "instagram.com/spicewood_organics" in result.contact_social.get_social_link("instagram").url
+    assert "youtube.com/@spicewoodorganics" in result.contact_social.get_social_link("youtube").url
 
     # 4. Products (DOM fallback with INR currency)
     assert len(result.products) >= 1
@@ -325,9 +327,9 @@ def test_magento_reference_store_handoff():
     assert "hydraulic machinery" in result.get_evidence("store.about_text").value
 
     # 3. Contacts & Socials
-    assert result.get_evidence("contact.email").value == "orders@lumina-hardware.com"
-    assert "555" in result.get_evidence("contact.phone").value
-    assert "linkedin.com/company/lumina-hardware" in result.get_evidence("social.linkedin").value
+    assert result.get_evidence("contact_email").value == "orders@lumina-hardware.com"
+    assert "555" in result.get_evidence("contact_phone").value
+    assert "linkedin.com/company/lumina-hardware" in result.contact_social.get_social_link("linkedin").url
 
     # 4. Products (DOM product-info-main)
     assert len(result.products) >= 1
@@ -390,16 +392,16 @@ def test_missing_observations_use_not_observed():
     result = extract_store_data(bundle)
 
     # Missing email/phone/socials should explicitly be NOT_OBSERVED
-    email_rec = result.get_evidence("contact.email")
+    email_rec = result.get_evidence("contact_email")
     assert email_rec.status == EvidenceStatus.NOT_OBSERVED
     assert email_rec.status.value == "Not observed"
     assert email_rec.value is None
 
-    phone_rec = result.get_evidence("contact.phone")
+    phone_rec = result.get_evidence("contact_phone")
     assert phone_rec.status == EvidenceStatus.NOT_OBSERVED
     assert phone_rec.status.value == "Not observed"
 
-    platform_rec = result.get_evidence("technology.ecommerce_platform")
+    platform_rec = result.get_evidence("platform")
     assert platform_rec.status == EvidenceStatus.NOT_OBSERVED
     assert platform_rec.status.value == "Not observed"
 
@@ -420,7 +422,7 @@ def test_blocked_bundle_produces_blocked_evidence():
     # Check blocked statuses
     assert result.platform.evidence.status == EvidenceStatus.BLOCKED
     assert result.store.records["store.name"].status == EvidenceStatus.BLOCKED
-    assert result.contact_social.records["contact.email"].status == EvidenceStatus.BLOCKED
+    assert result.contact_social.records["contact_email"].status == EvidenceStatus.BLOCKED
     assert len(result.products) == 0
 
 

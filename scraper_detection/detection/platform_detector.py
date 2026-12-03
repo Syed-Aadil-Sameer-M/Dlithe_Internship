@@ -16,12 +16,18 @@ from typing import Any, Iterable, Sequence
 from bs4 import BeautifulSoup, Tag
 
 from scraper_detection.schemas.evidence import (
+    DetectedTechnologyRecord,
     EvidenceMethod,
     EvidenceRecord,
     EvidenceStatus,
+    confidence_to_tier,
     map_access_state,
     parse_iso_timestamp,
 )
+
+PLATFORM_FIELD_KEY = "platform"
+DETECTOR_VERSION = "1.0"
+RULE_VERSION = "1.0"
 
 
 @dataclass(frozen=True)
@@ -47,6 +53,8 @@ class FingerprintIndicator:
     matched_value: str
     strength: str  # "strong", "medium", "weak"
     method: EvidenceMethod
+    source_url: str = ""
+    observed_at: datetime | None = None
 
 
 # Canonical platform names
@@ -304,9 +312,16 @@ class PlatformDetectionResult:
     platform: str | None
     matched_indicators: list[FingerprintIndicator] = field(default_factory=list)
     confidence_breakdown: dict[str, Any] = field(default_factory=dict)
+    detected_technologies: list[DetectedTechnologyRecord] = field(default_factory=list)
+    raw_indicators: list[FingerprintIndicator] = field(default_factory=list)
+    detector_version: str = DETECTOR_VERSION
+    rule_version: str = RULE_VERSION
 
     def to_evidence(self) -> EvidenceRecord:
         return self.evidence
+
+    def to_detected_technologies(self) -> list[DetectedTechnologyRecord]:
+        return list(self.detected_technologies)
 
     @property
     def is_found(self) -> bool:
@@ -336,7 +351,7 @@ class PlatformDetector:
 
         if not html or not html.strip():
             empty_evidence = EvidenceRecord(
-                field="technology.ecommerce_platform",
+                field=PLATFORM_FIELD_KEY,
                 value=None,
                 status=EvidenceStatus.NOT_OBSERVED,
                 source_url=source_url,
@@ -354,13 +369,16 @@ class PlatformDetector:
         soup = BeautifulSoup(html, "html.parser")
 
         # 1. Collect all matching indicators across all platform rules
-        matched_indicators = self._collect_matched_indicators(soup, html, script_urls)
+        matched_indicators = self._collect_matched_indicators(
+            soup, html, script_urls, source_url=source_url, observed_at=observed_at
+        )
 
         # 2. Score platforms and determine primary candidate
         result = self._evaluate_platform_scores(
             matched_indicators=matched_indicators,
             source_url=source_url,
             observed_at=observed_at,
+            raw_indicators=matched_indicators,
         )
 
         return result
@@ -401,7 +419,7 @@ class PlatformDetector:
         inaccessible_status = map_access_state(access_state)
         if inaccessible_status is not None:
             evidence = EvidenceRecord(
-                field="technology.ecommerce_platform",
+                field=PLATFORM_FIELD_KEY,
                 value=None,
                 status=inaccessible_status,
                 source_url=source_url,
@@ -488,7 +506,7 @@ class PlatformDetector:
                 aggregate_status = EvidenceStatus.ERROR
 
             evidence = EvidenceRecord(
-                field="technology.ecommerce_platform",
+                field=PLATFORM_FIELD_KEY,
                 value=None,
                 status=aggregate_status,
                 source_url=best_source_url,
@@ -503,19 +521,39 @@ class PlatformDetector:
                 confidence_breakdown={"platform_scores": {}},
             )
 
-        # Deduplicate indicators by (platform, indicator_name, matched_value)
+        # Preserve every per-page observation (distinct source_url / signal / value)
+        raw_seen_keys: set[tuple[str, str, str, str, str]] = set()
+        raw_indicators: list[FingerprintIndicator] = []
+        # Deduplicate indicators by (platform, indicator_name, matched_value) for scoring stability
         seen_keys: set[tuple[str, str, str]] = set()
         deduped_indicators: list[FingerprintIndicator] = []
         for ind in all_matched_indicators:
+            raw_key = (
+                ind.platform,
+                ind.source_url,
+                ind.signal_type,
+                ind.indicator_name,
+                ind.matched_value,
+            )
+            if raw_key not in raw_seen_keys:
+                raw_seen_keys.add(raw_key)
+                raw_indicators.append(ind)
+
             key = (ind.platform, ind.indicator_name, ind.matched_value)
             if key not in seen_keys:
                 seen_keys.add(key)
                 deduped_indicators.append(ind)
 
+        matched_source_url = next(
+            (ind.source_url for ind in raw_indicators if ind.source_url),
+            best_source_url,
+        )
+
         return self._evaluate_platform_scores(
             matched_indicators=deduped_indicators,
-            source_url=best_source_url,
+            source_url=matched_source_url,
             observed_at=effective_time,
+            raw_indicators=raw_indicators,
         )
 
     def detect_from_crawl_bundle(self, crawl_bundle: Any) -> PlatformDetectionResult:
@@ -532,20 +570,26 @@ class PlatformDetector:
         soup: BeautifulSoup,
         raw_html: str,
         extra_script_urls: Sequence[str] | None = None,
+        source_url: str = "",
+        observed_at: datetime | None = None,
     ) -> list[FingerprintIndicator]:
         """Inspect HTML, scripts, assets, and metadata against all platform rules."""
         matched: list[FingerprintIndicator] = []
+        matched_script_urls_by_platform: dict[str, set[str]] = {}
 
-        # Gather page asset URLs
-        script_srcs = [
+        # Gather page asset URLs (deduplicated preserving order)
+        raw_script_srcs = [
             s["src"].strip() for s in soup.find_all("script", src=True) if s.get("src")
         ]
         if extra_script_urls:
-            script_srcs.extend(extra_script_urls)
+            raw_script_srcs.extend(s.strip() for s in extra_script_urls if s and s.strip())
+        script_srcs = list(dict.fromkeys(raw_script_srcs))
 
-        link_hrefs = [
-            lnk["href"].strip() for lnk in soup.find_all("link", href=True) if lnk.get("href")
-        ]
+        link_hrefs = list(
+            dict.fromkeys(
+                lnk["href"].strip() for lnk in soup.find_all("link", href=True) if lnk.get("href")
+            )
+        )
         all_asset_urls = script_srcs + link_hrefs
 
         # Gather meta tags
@@ -568,6 +612,7 @@ class PlatformDetector:
             if rule.signal_type == "script_url":
                 for src in script_srcs:
                     if self._matches_pattern(src, rule.pattern, rule.is_regex):
+                        matched_script_urls_by_platform.setdefault(rule.platform, set()).add(src.lower())
                         matched.append(
                             FingerprintIndicator(
                                 platform=rule.platform,
@@ -576,13 +621,18 @@ class PlatformDetector:
                                 matched_value=src,
                                 strength=rule.strength,
                                 method=rule.method,
+                                source_url=source_url,
+                                observed_at=observed_at,
                             )
                         )
                         break
 
-            # 2. asset_url rules
+            # 2. asset_url rules (skip if identical underlying URL already matched script_url)
             elif rule.signal_type == "asset_url":
+                already_matched_scripts = matched_script_urls_by_platform.get(rule.platform, set())
                 for asset in all_asset_urls:
+                    if asset.lower() in already_matched_scripts:
+                        continue
                     if self._matches_pattern(asset, rule.pattern, rule.is_regex):
                         matched.append(
                             FingerprintIndicator(
@@ -592,6 +642,8 @@ class PlatformDetector:
                                 matched_value=asset,
                                 strength=rule.strength,
                                 method=rule.method,
+                                source_url=source_url,
+                                observed_at=observed_at,
                             )
                         )
                         break
@@ -611,6 +663,8 @@ class PlatformDetector:
                                 matched_value=meta_str,
                                 strength=rule.strength,
                                 method=rule.method,
+                                source_url=source_url,
+                                observed_at=observed_at,
                             )
                         )
                         break
@@ -626,6 +680,8 @@ class PlatformDetector:
                             matched_value=rule.pattern,
                             strength=rule.strength,
                             method=rule.method,
+                            source_url=source_url,
+                            observed_at=observed_at,
                         )
                     )
 
@@ -641,6 +697,8 @@ class PlatformDetector:
                             matched_value=body_classes,
                             strength=rule.strength,
                             method=rule.method,
+                            source_url=source_url,
+                            observed_at=observed_at,
                         )
                     )
                 else:
@@ -656,6 +714,8 @@ class PlatformDetector:
                                     matched_value=cls_str,
                                     strength=rule.strength,
                                     method=rule.method,
+                                    source_url=source_url,
+                                    observed_at=observed_at,
                                 )
                             )
                             break
@@ -676,6 +736,8 @@ class PlatformDetector:
                                     matched_value=full_attr,
                                     strength=rule.strength,
                                     method=rule.method,
+                                    source_url=source_url,
+                                    observed_at=observed_at,
                                 )
                             )
                             has_attr = True
@@ -696,6 +758,8 @@ class PlatformDetector:
                                 matched_value=action,
                                 strength=rule.strength,
                                 method=rule.method,
+                                source_url=source_url,
+                                observed_at=observed_at,
                             )
                         )
                         break
@@ -711,6 +775,8 @@ class PlatformDetector:
                                     matched_value=inp_str,
                                     strength=rule.strength,
                                     method=rule.method,
+                                    source_url=source_url,
+                                    observed_at=observed_at,
                                 )
                             )
                             break
@@ -730,11 +796,13 @@ class PlatformDetector:
         matched_indicators: list[FingerprintIndicator],
         source_url: str,
         observed_at: datetime,
+        raw_indicators: list[FingerprintIndicator] | None = None,
     ) -> PlatformDetectionResult:
         """Group indicators by platform, calculate confidence, and assign EvidenceStatus."""
+        effective_raw = raw_indicators if raw_indicators is not None else matched_indicators
         if not matched_indicators:
             evidence = EvidenceRecord(
-                field="technology.ecommerce_platform",
+                field=PLATFORM_FIELD_KEY,
                 value=None,
                 status=EvidenceStatus.NOT_OBSERVED,
                 source_url=source_url,
@@ -747,6 +815,9 @@ class PlatformDetector:
                 platform=None,
                 matched_indicators=[],
                 confidence_breakdown={"platform_scores": {}},
+                raw_indicators=[],
+                detector_version=DETECTOR_VERSION,
+                rule_version=RULE_VERSION,
             )
 
         # Group indicators by platform
@@ -799,7 +870,7 @@ class PlatformDetector:
         if len(strong_platforms) > 1:
             # Conflicting evidence -> UNVERIFIED
             evidence = EvidenceRecord(
-                field="technology.ecommerce_platform",
+                field=PLATFORM_FIELD_KEY,
                 value=top_platform,
                 status=EvidenceStatus.UNVERIFIED,
                 source_url=source_url,
@@ -816,13 +887,21 @@ class PlatformDetector:
                     "conflict": True,
                     "reason": f"Conflicting strong signals for {strong_platforms}",
                 },
+                raw_indicators=list(effective_raw),
+                detector_version=DETECTOR_VERSION,
+                rule_version=RULE_VERSION,
             )
+
+        top_raw_indicators = [
+            ind for ind in effective_raw if ind.platform == top_platform
+        ] or list(top_info["indicators"])
 
         # Sufficient evidence check:
         # Requires at least 1 strong signal or >= 2 medium signals (confidence >= 0.70)
+        detected_technologies: list[DetectedTechnologyRecord] = []
         if top_conf >= 0.70 and top_info["strong"] >= 1 or (top_info["medium"] >= 2):
             evidence = EvidenceRecord(
-                field="technology.ecommerce_platform",
+                field=PLATFORM_FIELD_KEY,
                 value=top_platform,
                 status=EvidenceStatus.FOUND,
                 source_url=source_url,
@@ -830,10 +909,27 @@ class PlatformDetector:
                 method=top_method,
                 confidence=top_conf,
             )
+            tech_source_url = next(
+                (i.source_url for i in top_raw_indicators if i.source_url),
+                source_url,
+            )
+            tech_evidence = "; ".join(
+                f"{i.signal_type}:{i.indicator_name}={i.matched_value}"
+                for i in top_info["indicators"]
+            )[:500]
+            detected_technologies.append(
+                DetectedTechnologyRecord(
+                    category="ecommerce",
+                    name=top_platform,
+                    confidence=confidence_to_tier(top_conf),
+                    evidence=tech_evidence or top_platform,
+                    source_url=tech_source_url,
+                )
+            )
         else:
             # Ambiguous or weak evidence (e.g. only 1 medium or 1 weak signal) -> UNVERIFIED
             evidence = EvidenceRecord(
-                field="technology.ecommerce_platform",
+                field=PLATFORM_FIELD_KEY,
                 value=top_platform,
                 status=EvidenceStatus.UNVERIFIED,
                 source_url=source_url,
@@ -850,6 +946,10 @@ class PlatformDetector:
                 "platform_scores": platform_scores,
                 "conflict": False,
             },
+            detected_technologies=detected_technologies,
+            raw_indicators=top_raw_indicators,
+            detector_version=DETECTOR_VERSION,
+            rule_version=RULE_VERSION,
         )
 
     def _compute_platform_confidence(
