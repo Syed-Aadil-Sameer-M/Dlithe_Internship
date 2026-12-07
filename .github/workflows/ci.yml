@@ -92,3 +92,39 @@ jobs:
       - name: Report pending integration
         if: steps.check_frontend.outputs.available == 'false'
         run: echo "Frontend checks skipped because source files are not integrated yet."
+  backend-tests:
+    name: Backend Python Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check backend files
+        id: check_backend
+        run: |
+          if [ -f backend/pyproject.toml ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python
+        if: steps.check_backend.outputs.available == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.15.2'
+
+      - name: Install backend dependencies
+        if: steps.check_backend.outputs.available == 'true'
+        working-directory: backend
+        run: python -m pip install -e ".[test]"
+
+      - name: Run backend tests
+        if: steps.check_backend.outputs.available == 'true'
+        working-directory: backend
+        run: python -m pytest
+
+      - name: Report pending integration
+        if: steps.check_backend.outputs.available == 'false'
+        run: echo "Backend tests skipped because backend files are not integrated yet."
