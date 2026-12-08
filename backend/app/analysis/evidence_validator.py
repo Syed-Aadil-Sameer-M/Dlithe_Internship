@@ -30,9 +30,14 @@ from pydantic import ValidationError
 from app.models.api import EvidenceRecord
 
 # --- Confidence rubric --------------------------------------------------
-# PROPOSAL: needs sign-off from D3 and D1 before it is treated as final.
-HIGH_CONFIDENCE_MIN = 0.8
-MEDIUM_CONFIDENCE_MIN = 0.5
+# Agreed with D3 (reply of Dec 2026): high >= 0.85, medium 0.60-0.84, low < 0.60.
+# Note: confidence is a heuristic, not a calibrated probability, and non-"found"
+# records (blocked, not observed, ...) can carry a high number. Always check the
+# status before using confidence for scoring.
+# TODO(team): D1's database adapter (0.80 / 0.50) and D3's confidence_to_tier()
+# (0.80 / 0.65) still use different cut-offs. One shared function is needed.
+HIGH_CONFIDENCE_MIN = 0.85
+MEDIUM_CONFIDENCE_MIN = 0.60
 
 _VALID_STATUSES = {
     "found",

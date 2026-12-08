@@ -45,18 +45,38 @@ MAX_REFS_PER_FACT = 5
 # "presence" -> only the fact that it was found (and how many times) is sent
 # anything else -> excluded
 FIELD_POLICY: dict[str, str] = {
+    # --- D3's current evidence keys (Day 12, aligned with the database) ---
+    "platform": "value",
     "store.name": "value",
+    "category": "value",
+    "country_code": "value",
+    "product_count_estimate": "value",
+    "price_min": "value",
+    "price_max": "value",
+    "price_currency": "value",
+    # Names come from D3's fixed detector catalogue (e.g. "Klaviyo, Mailchimp"),
+    # not from free page text.
+    "detected_technologies": "value",
+    "has_email_popup": "presence",
+    "has_sms_optin": "presence",
+    "has_discount_offer": "presence",
+    "social_links": "presence",
+    "contact_email": "presence",  # personal data: never send the address
+    "contact_phone": "presence",  # personal data: never send the number
+    "contact_name": "presence",  # personal data: never send the name
+    # --- Legacy keys used before D3's Day 12 (kept for compatibility) ---
     "technology.ecommerce_platform": "value",
     "product.currency": "value",
-    "contact.email": "presence",  # personal data: never send the address
-    "contact.phone": "presence",  # personal data: never send the number
+    "contact.email": "presence",
+    "contact.phone": "presence",
     "social.*": "presence",
     "product.price": "presence",
     "product.original_price": "presence",
     "product.discount_price": "presence",
     "product.availability": "presence",
-    # Deliberately excluded (long, untrusted, or not needed for the note):
-    #   store.about_text, product.title, product.url, product.description
+    # Deliberately excluded (long, untrusted free text, or not needed for the note):
+    #   store.about_text, discount_text_sample, promotion.discount_code,
+    #   signup.popup, product.title, product.url, product.description
 }
 
 _LIMITATION_STATUSES = {"not_observed", "unverified", "unavailable", "blocked", "error"}

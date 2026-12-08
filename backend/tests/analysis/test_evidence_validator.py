@@ -114,9 +114,9 @@ def test_status_spellings_are_normalised(raw, expected):
 # --- Confidence rubric -----------------------------------------------------
 @pytest.mark.parametrize(
     "raw,expected",
-    [(1.0, "high"), (0.8, "high"), (0.79, "medium"), (0.5, "medium"), (0.49, "low"),
-     (0.0, "low"), ("High", "high"), (None, None), (1.2, None), (-0.1, None),
-     (float("nan"), None), (True, None), ("sure", None)],
+    [(1.0, "high"), (0.95, "high"), (0.85, "high"), (0.84, "medium"), (0.80, "medium"),
+     (0.60, "medium"), (0.59, "low"), (0.0, "low"), ("High", "high"), (None, None),
+     (1.2, None), (-0.1, None), (float("nan"), None), (True, None), ("sure", None)],
 )
 def test_confidence_bucket(raw, expected):
     assert to_confidence_bucket(raw) == expected
