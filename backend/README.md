@@ -12,6 +12,9 @@ Supabase service-role key is backend-only and must never be exposed to a
 browser. The API health/version endpoints start without database credentials. Database
 access requires `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in the process
 environment.
+The installed backend package includes the repository's browser automation and
+extraction packages. Install the Playwright Chromium runtime once per host with
+`python -m playwright install chromium` before enabling research jobs.
 
 ## Run
 
@@ -52,6 +55,19 @@ through a fake Supabase client.
 See [the API integration note](docs/api-integration-v1.md) and
 [the Week 1 candidate gate](docs/contract-v1-candidate.md) for handoff
 boundaries and pending sign-off.
+
+The v1 `POST /api/v1/research` and `GET /api/v1/jobs/{job_id}` routes are wired
+to the bounded crawler, deterministic extraction, evidence validation,
+optional grounded marketing note, and Supabase persistence when both database
+credentials are configured. The endpoints return a structured HTTP 503 without
+those credentials. Fit-score publication remains disabled until its dimensions,
+weights, and minimum coverage are approved; the API does not invent a score.
+Do not expose the research API publicly until DNS pinning is verified for the
+D2 robots.txt request context or equivalent network-level egress controls are
+in place; see the API integration note.
+Accepted jobs are recorded in the canonical `crawl_runs` table, with stage,
+progress, update time, and safe error fields added by the job-lifecycle
+migration. The API reports progress only at actual stage boundaries.
 
 The project uses Supabase PostgreSQL only. The root
 `store_research_tool_final_schema.sql` is a PostgreSQL schema snapshot; the

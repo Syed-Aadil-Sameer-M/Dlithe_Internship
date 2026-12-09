@@ -7,6 +7,7 @@ class BrowserLaunchConfig:
 
     headless: bool = True
     slow_mo_ms: int = 0
+    args: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

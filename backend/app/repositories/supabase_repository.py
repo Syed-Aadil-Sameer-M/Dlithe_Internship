@@ -9,7 +9,13 @@ from typing import Literal, TypeVar
 import httpx
 from postgrest.exceptions import APIError
 
-from app.models.api import EvidenceRecord, StoreProfile
+from app.models.api import (
+    ErrorResponse,
+    EvidenceRecord,
+    JobStatus,
+    ResearchRequest,
+    StoreProfile,
+)
 from app.repositories.protocols import SupabaseClientProtocol
 
 logger = logging.getLogger(__name__)
@@ -39,6 +45,161 @@ class SupabaseRepository:
     def __init__(self, client: SupabaseClientProtocol) -> None:
         self._client = client
 
+    async def create_job(
+        self,
+        status: JobStatus,
+        request: ResearchRequest,
+        domain: str,
+    ) -> None:
+        normalized_domain = self._canonical_domain(domain)
+        store_response = await self._execute(
+            lambda: (
+                self._client.table("stores")
+                .upsert(
+                    {
+                        "domain": normalized_domain,
+                        "input_url": request.store_url,
+                    },
+                    on_conflict="domain",
+                )
+                .select("id")
+                .single()
+                .execute()
+            )
+        )
+        store_id = self._row_id(store_response, "stores")
+        await self._execute(
+            lambda: (
+                self._client.table("crawl_runs")
+                .upsert(
+                    {
+                        "job_id": status.job_id,
+                        "store_id": store_id,
+                        "status": "pending",
+                        "schema_version": status.schema_version,
+                        "stage": status.stage,
+                        "progress": status.progress,
+                        "started_at": status.created_at.isoformat(),
+                        "updated_at": status.updated_at.isoformat(),
+                    },
+                    on_conflict="job_id",
+                )
+                .execute()
+            )
+        )
+
+    async def update_job_status(self, status: JobStatus) -> None:
+        database_status = {
+            "queued": "pending",
+            "crawling": "running",
+            "processing": "running",
+            "succeeded": "success",
+            "blocked": "blocked",
+            "unavailable": "unavailable",
+            "failed": "failed",
+        }[status.status]
+        completed = status.status in {
+            "succeeded",
+            "blocked",
+            "unavailable",
+            "failed",
+        }
+        error = status.error
+        payload: dict[str, object] = {
+            "status": database_status,
+            "stage": status.stage,
+            "progress": status.progress,
+            "updated_at": status.updated_at.isoformat(),
+            "completed_at": status.updated_at.isoformat() if completed else None,
+            "error_code": error.code if error is not None else None,
+            "error_message": error.message if error is not None else None,
+        }
+        await self._execute(
+            lambda: (
+                self._client.table("crawl_runs")
+                .update(payload)
+                .eq("job_id", status.job_id)
+                .execute()
+            )
+        )
+
+    async def get_job_status(self, job_id: str) -> JobStatus | None:
+        response = await self._execute(
+            lambda: (
+                self._client.table("crawl_runs")
+                .select(
+                    "job_id,status,schema_version,stage,progress,started_at,updated_at,"
+                    "error_code,error_message,"
+                    "stores(id,domain,input_url,name,category,country_code,platform,"
+                    "platform_confidence),"
+                    "store_profiles(product_count_estimate,price_min,price_max,"
+                    "price_currency,has_email_popup,has_sms_optin,has_discount_offer,"
+                    "discount_text_sample,contact_email,contact_name,contact_phone,"
+                    "marketing_gap_note,"
+                    "source_pages),"
+                    "field_evidence(field_key,value,status,source_url,observed_at,method,"
+                    "confidence,evidence_note),"
+                    "detected_technologies(category,name,confidence,evidence,source_url),"
+                    "social_links(platform,url,follower_count,source_url),"
+                    "fit_scores(total_score,breakdown,marketing_gap_note,formula_version,"
+                    "confidence)"
+                )
+                .eq("job_id", job_id)
+                .maybe_single()
+                .execute()
+            )
+        )
+        row = getattr(response, "data", None)
+        if row is None:
+            return None
+        if not isinstance(row, dict):
+            raise RepositoryError(
+                "invalid_database_response",
+                "The database returned an invalid job response.",
+            )
+
+        try:
+            stage_value = row.get("stage")
+            status = {
+                "pending": "queued",
+                "running": "crawling" if stage_value == "crawl" else "processing",
+                "success": "succeeded",
+                "blocked": "blocked",
+                "unavailable": "unavailable",
+                "failed": "failed",
+            }.get(row.get("status"))
+            if status is None:
+                raise RepositoryError(
+                    "invalid_database_response",
+                    "The database returned an unsupported job status.",
+                )
+            stage = stage_value if isinstance(stage_value, str) else None
+            result = self._profile_from_job_row(row) if status == "succeeded" else None
+            error = None
+            if status in {"blocked", "unavailable", "failed"}:
+                error = ErrorResponse(
+                    code=row.get("error_code") or "research_failed",
+                    message=row.get("error_message")
+                    or "The research job did not complete.",
+                    stage=stage,
+                )
+            return JobStatus(
+                schema_version=row.get("schema_version", "v1.0"),
+                job_id=row["job_id"],
+                status=status,
+                stage=stage,
+                progress=row.get("progress"),
+                created_at=row["started_at"],
+                updated_at=row["updated_at"],
+                result=result,
+                error=error,
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise RepositoryError(
+                "invalid_database_response",
+                "The database returned an invalid job status record.",
+            ) from error
+
     async def persist_profile(self, job_id: str, profile: StoreProfile) -> StoreProfile:
         domain = self._canonical_domain(profile.domain)
         store_payload = {
@@ -64,7 +225,6 @@ class SupabaseRepository:
         )
         store_id = self._row_id(store_response, "stores")
 
-        now = datetime.now(timezone.utc).isoformat()
         run_response = await self._execute(
             lambda: (
                 self._client.table("crawl_runs")
@@ -72,11 +232,7 @@ class SupabaseRepository:
                     {
                         "job_id": job_id,
                         "store_id": store_id,
-                        "status": "running",
                         "schema_version": SCHEMA_VERSION,
-                        "started_at": now,
-                        "completed_at": None,
-                        "error_message": None,
                     },
                     on_conflict="job_id",
                 )
@@ -100,7 +256,12 @@ class SupabaseRepository:
                     .update(
                         {
                             "status": "success",
+                            "stage": "complete",
+                            "progress": 100,
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
                             "completed_at": datetime.now(timezone.utc).isoformat(),
+                            "error_code": None,
+                            "error_message": None,
                         }
                     )
                     .eq("id", crawl_id)
@@ -133,6 +294,7 @@ class SupabaseRepository:
                         "contact_email": profile.contact_email,
                         "contact_name": profile.contact_name,
                         "contact_phone": profile.contact_phone,
+                        "marketing_gap_note": profile.marketing_gap_note,
                         "source_pages": profile.source_pages,
                     },
                     on_conflict="crawl_id",
@@ -242,8 +404,10 @@ class SupabaseRepository:
                 .update(
                     {
                         "status": "failed",
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
                         "completed_at": datetime.now(timezone.utc).isoformat(),
-                        "error_message": error_code,
+                        "error_code": error_code,
+                        "error_message": "The research result could not be saved.",
                     }
                 )
                 .eq("id", crawl_id)
@@ -289,6 +453,59 @@ class SupabaseRepository:
                 f"The database returned an invalid {table} identifier.",
             )
         return row_id
+
+    @classmethod
+    def _profile_from_job_row(cls, row: dict[str, object]) -> StoreProfile:
+        store = cls._related_one(row.get("stores"))
+        profile = cls._related_one(row.get("store_profiles"))
+        if store is None or profile is None:
+            raise RepositoryError(
+                "invalid_database_response",
+                "The database returned an incomplete successful job.",
+            )
+        evidence = cls._related_many(row.get("field_evidence"))
+        technologies = cls._related_many(row.get("detected_technologies"))
+        social_links = cls._related_many(row.get("social_links"))
+        fit_score = cls._related_one(row.get("fit_scores"))
+
+        payload = {
+            "store_id": store.get("id"),
+            "domain": store.get("domain"),
+            "input_url": store.get("input_url"),
+            "name": store.get("name"),
+            "category": store.get("category"),
+            "country_code": store.get("country_code"),
+            "platform": store.get("platform", "unknown"),
+            "platform_confidence": store.get("platform_confidence", "low"),
+            **profile,
+            "evidence": evidence,
+            "detected_technologies": technologies,
+            "social_links": social_links,
+            "fit_score": fit_score,
+        }
+        try:
+            return StoreProfile.model_validate(payload)
+        except (TypeError, ValueError) as error:
+            raise RepositoryError(
+                "invalid_database_response",
+                "The database returned an invalid research profile.",
+            ) from error
+
+    @staticmethod
+    def _related_one(value: object) -> dict[str, object] | None:
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, list) and value and isinstance(value[0], dict):
+            return value[0]
+        return None
+
+    @staticmethod
+    def _related_many(value: object) -> list[dict[str, object]]:
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+        if isinstance(value, dict):
+            return [value]
+        return []
 
     @staticmethod
     def _canonical_domain(domain: str) -> str:

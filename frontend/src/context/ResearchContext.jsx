@@ -5,7 +5,8 @@ import {
   mockBlockedStoreProfile,
   mockUncertainStoreProfile,
 } from '../services/mockApi.js';
-import { apiRequest } from '../services/api.js';
+import { apiRequest, pollResearchJob } from '../services/api.js';
+import { mapApiProfile } from '../services/profileMapper.js';
 import { isApiConfigured } from '../config/index.js';
 import { validateSearchInput } from '../utils/urlValidation.js';
 import { ResearchContext } from './researchContextInstance.js';
@@ -90,43 +91,34 @@ export function ResearchProvider({ children }) {
       const target = validation.normalizedUrl;
 
       try {
-        // Stage 1: Validating
-        await new Promise((res) => setTimeout(res, 400));
-        setResearchStatus('crawling');
-
-        // Stage 2: Crawling & Extraction
-        await new Promise((res) => setTimeout(res, 600));
-        setResearchStatus('processing');
-
         // If backend API URL is configured, call the live API;
         // otherwise, use clearly labelled temporary mock data for UI testing.
         if (isApiConfigured) {
-          try {
-            const liveData = await apiRequest('/api/v1/research', {
-              method: 'POST',
-              body: JSON.stringify({ target }),
-            });
-            setResult({
-              ...liveData,
-              queryType: 'url',
-            });
-            setResearchStatus('succeeded');
-          } catch (apiErr) {
-            // Graceful fallback to mock preview with clear notification
-            setResearchStatus('succeeded');
-            setResult({
-              ...mockStoreProfile,
-              queryType: 'url',
-              base_url: target.startsWith('http') ? target : `https://${target}`,
-              store: {
-                ...mockStoreProfile.store,
-                name: target.replace(/^https?:\/\//i, '').split('/')[0],
-              },
-              message: `API note: Live backend returned (${apiErr.message}). Displaying mock preview.`,
-            });
+          const queued = await apiRequest('/api/v1/research', {
+            method: 'POST',
+            body: JSON.stringify({ store_url: target }),
+          });
+          if (!queued?.job_id) {
+            throw new Error('The server did not return a research job ID.');
+          }
+          setResearchStatus(queued.status || 'queued');
+          const completed = await pollResearchJob(queued.job_id, setResearchStatus);
+          if (completed.status === 'succeeded') {
+            if (!completed.result) {
+              throw new Error('The server completed the job without a profile.');
+            }
+            setResult(mapApiProfile(completed.result));
+          } else {
+            setError(
+              completed.error?.message || 'The research job did not complete.'
+            );
           }
         } else {
           // TEMPORARY: Isolated mock data fixtures for UI testing and status verification
+          await new Promise((res) => setTimeout(res, 400));
+          setResearchStatus('crawling');
+          await new Promise((res) => setTimeout(res, 600));
+          setResearchStatus('processing');
           await new Promise((res) => setTimeout(res, 500));
           let sample = mockStoreProfile;
           if (/block|protected/i.test(target)) {
@@ -146,8 +138,12 @@ export function ResearchProvider({ children }) {
           });
           setResearchStatus(sample.status);
         }
-      } catch {
-        setError('Something went wrong during research. Please try again.');
+      } catch (researchError) {
+        setError(
+          researchError instanceof Error
+            ? researchError.message
+            : 'Something went wrong during research. Please try again.'
+        );
         setResearchStatus('failed');
       } finally {
         setLoading(false);

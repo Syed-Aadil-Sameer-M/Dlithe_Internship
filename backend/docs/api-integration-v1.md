@@ -18,14 +18,24 @@ result. Progress is nullable when no meaningful measured progress is known.
 
 ## Next planned routes
 
-The Developer 1 sprint schedules these after the Week 1 contract gate:
+The route contracts are implemented as of the Day 8–9 backend work:
 
 - `POST /api/v1/research` to accept a `ResearchRequest`.
 - `GET /api/v1/jobs/{job_id}` to return `JobStatus`.
 
-They are not implemented by the Day 4–7 work; the current version and health
-routes do not start a crawl. D5 should use the fixtures and not import backend
-internals.
+When both Supabase credentials are configured, the application wires these
+routes to URL validation, bounded D2 crawling, D3 deterministic extraction, D4
+evidence validation and an optional grounded marketing note. A missing
+credential leaves the routes disabled with a structured HTTP 503. Chromium
+pins the primary browser hostname to the validated IP and rejects other
+hostname resolutions. D2's `page.request` robots.txt fetch uses a separate
+request context, however, so DNS pinning for that request path is not yet
+verified; do not expose live research publicly until that path is pinned or
+enforced by network-level egress controls. Fit-score publication is
+intentionally omitted until the scoring dimensions, weights and minimum
+coverage policy are approved; the API does not manufacture a score. The
+endpoint and status payload remain a contract candidate pending team sign-off.
+D5 should use the fixtures and not import backend internals.
 
 ## Status and error semantics
 

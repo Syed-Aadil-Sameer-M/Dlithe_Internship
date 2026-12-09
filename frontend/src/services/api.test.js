@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { apiRequest, ApiError } from './api.js';
+import { apiRequest, ApiError, pollResearchJob } from './api.js';
 
 // Mock the config module to simulate an active API base URL
 vi.mock('../config', () => ({
@@ -128,5 +128,43 @@ describe('API Client (apiRequest & ApiError)', () => {
       expect(err.message).toBe('Request failed with status 500.');
       expect(err.status).toBe(500);
     }
+  });
+
+  it('polls until a terminal job state and reports the observed states', async () => {
+    vi.useFakeTimers();
+    const jobs = [
+      { job_id: 'job-1', status: 'queued' },
+      { job_id: 'job-1', status: 'succeeded', result: { store_id: 1 } },
+    ];
+    global.fetch = vi.fn().mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(jobs.shift()),
+    }));
+    const observed = [];
+
+    const pending = pollResearchJob('job-1', (status) => observed.push(status), {
+      intervalMs: 10,
+      timeoutMs: 100,
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    const result = await pending;
+
+    expect(result.status).toBe('succeeded');
+    expect(observed).toEqual(['queued', 'succeeded']);
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it('rejects a job response with a mismatched job ID', async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ job_id: 'other-job', status: 'queued' }),
+    });
+
+    await expect(pollResearchJob('job-1')).rejects.toThrow(
+      'Server returned an invalid research job status.'
+    );
   });
 });

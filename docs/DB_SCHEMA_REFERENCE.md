@@ -44,11 +44,11 @@ codes, not stack traces or transport details.
 |---|---|---|
 | Store identity and platform | `stores` | Canonical domain is unique; platform and confidence use the shared API vocabulary. |
 | Run state and page count | `crawl_runs` | One row per job; `crawl_runs` remains the only run-history table. |
-| Profile fields and source pages | `store_profiles` | One profile per run; source pages are a JSON array. |
+| Profile fields, source pages, and grounded marketing note | `store_profiles` | One profile per run; source pages are a JSON array; note is bounded and may be absent. |
 | Field observations | `field_evidence` | Values retain status, source URL, observation time, method, and confidence as required by the evidence contract. |
 | Technology detections | `detected_technologies` | Preserve category, confidence, supporting evidence, and source URL. |
 | Public social links | `social_links` | Preserve platform, URL, and source URL; follower counts remain optional. |
-| Score and explanation | `fit_scores` | Scores are deterministic, versioned, and constrained to 0–100. |
+| Score and explanation | `fit_scores` | Scores are deterministic, versioned, and constrained to 0–100; publication is gated on approved weights and coverage. |
 | Cache metadata | `cache_entries` | Cache expiry is explicit and tied to a crawl run and schema version. |
 | Crawl page metadata | `research_pages` | Page and access states remain bounded to the schema's declared values. |
 | Generated report metadata | `reports` | Store the approved format and report path for a crawl run. |

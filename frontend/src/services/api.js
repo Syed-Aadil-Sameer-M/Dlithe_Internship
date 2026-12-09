@@ -2,6 +2,15 @@
 import { API_BASE_URL } from "../config";
 
 const REQUEST_TIMEOUT = 15000;
+const JOB_POLL_INTERVAL = 1000;
+const JOB_POLL_TIMEOUT = 240000;
+const TERMINAL_JOB_STATUSES = new Set([
+  "succeeded",
+  "blocked",
+  "unavailable",
+  "failed",
+]);
+const ACTIVE_JOB_STATUSES = new Set(["queued", "crawling", "processing"]);
 
 export class ApiError extends Error {
   constructor(message, status = null) {
@@ -65,4 +74,44 @@ export async function apiRequest(path, options = {}) {
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+export async function pollResearchJob(
+  jobId,
+  onStatus = () => {},
+  { intervalMs = JOB_POLL_INTERVAL, timeoutMs = JOB_POLL_TIMEOUT } = {}
+) {
+  if (
+    typeof jobId !== "string" ||
+    !jobId ||
+    !Number.isFinite(intervalMs) ||
+    intervalMs <= 0 ||
+    !Number.isFinite(timeoutMs) ||
+    timeoutMs <= 0
+  ) {
+    throw new ApiError("Research job polling parameters are invalid.");
+  }
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    const job = await apiRequest(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
+    if (!job || job.job_id !== jobId || typeof job.status !== "string") {
+      throw new ApiError("Server returned an invalid research job status.");
+    }
+
+    if (TERMINAL_JOB_STATUSES.has(job.status)) {
+      onStatus(job.status);
+      return job;
+    }
+    if (!ACTIVE_JOB_STATUSES.has(job.status)) {
+      throw new ApiError("Server returned an unsupported research job status.");
+    }
+    onStatus(job.status);
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
+  }
+
+  throw new ApiError("Research job did not finish before the polling time limit.");
 }

@@ -138,6 +138,7 @@ class StoreProfile(APIModel):
     contact_email: str | None = None
     contact_name: str | None = None
     contact_phone: str | None = None
+    marketing_gap_note: str | None = Field(default=None, max_length=400)
     source_pages: list[str] = Field(default_factory=list)
     evidence: list[EvidenceRecord] = Field(default_factory=list)
     detected_technologies: list[TechnologySummary] = Field(default_factory=list)

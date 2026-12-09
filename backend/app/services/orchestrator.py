@@ -56,22 +56,40 @@ class ResearchOrchestrator(
     ) -> None:
         self._dependencies = dependencies
 
-    async def run(self, request: ResearchRequest) -> JobStatus:
+    async def run(
+        self,
+        request: ResearchRequest,
+        *,
+        job_id: str | None = None,
+        on_stage: Callable[[JobStage], Awaitable[None]] | None = None,
+    ) -> JobStatus:
         now = datetime.now(timezone.utc)
-        job_id = str(uuid4())
+        job_id = job_id or str(uuid4())
         stage: JobStage = "validate"
 
         try:
+            if on_stage is not None:
+                await on_stage(stage)
             target = await self._dependencies.validate_url(request)
             stage = "crawl"
+            if on_stage is not None:
+                await on_stage(stage)
             crawl_bundle = await self._dependencies.crawl(target)
             stage = "extract"
+            if on_stage is not None:
+                await on_stage(stage)
             evidence = await self._dependencies.extract(crawl_bundle)
             stage = "validate_evidence"
+            if on_stage is not None:
+                await on_stage(stage)
             validated_evidence = await self._dependencies.validate_evidence(evidence)
             stage = "score_and_narrative"
+            if on_stage is not None:
+                await on_stage(stage)
             profile = await self._dependencies.score_and_narrative(validated_evidence)
             stage = "persist"
+            if on_stage is not None:
+                await on_stage(stage)
             profile = await self._dependencies.persist(job_id, profile)
         except URLGuardError as error:
             return self._failed(
@@ -99,6 +117,29 @@ class ResearchOrchestrator(
                 error.status,
                 error.code,
                 error.message,
+            )
+        except TimeoutError:
+            return self._failed(
+                job_id,
+                now,
+                stage,
+                "unavailable",
+                "stage_timeout",
+                "The research stage exceeded its time limit.",
+            )
+        except Exception as error:
+            logger.error(
+                "Research pipeline failed at stage=%s error_type=%s",
+                stage,
+                type(error).__name__,
+            )
+            return self._failed(
+                job_id,
+                now,
+                stage,
+                "failed",
+                "internal_pipeline_error",
+                "The research job could not be completed.",
             )
 
         return JobStatus(
