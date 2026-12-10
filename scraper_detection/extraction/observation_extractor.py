@@ -35,6 +35,7 @@ from scraper_detection.schemas.evidence import (
     EvidenceStatus,
     map_access_state,
     parse_iso_timestamp,
+    status_to_db_value,
 )
 
 SUPPORTED_OBSERVATION_FIELDS: tuple[str, ...] = (
@@ -54,11 +55,19 @@ INTERNAL_OBSERVATION_FIELDS: tuple[str, ...] = (
 DIAGNOSTIC_EXTRA_KEYS: frozenset[str] = frozenset({
     "scroll_observation",
     "inspection_error",
+    "page_readiness",
+    "deadline_timeout",
+    "crawl_error",
 })
 
 # Regex patterns for newsletter / email signup context
 NEWSLETTER_KEYWORDS = re.compile(
     r"\b(?:newsletter|subscribe|subscription|mailing\s*list|sign\s*up\s*for\s*(?:updates|email|deals|vip|news)|get\s*updates|join\s*(?:our\s*)?(?:club|list|family|community)|stay\s*in\s*touch|kmail|klaviyo|mailchimp)\b",
+    re.I,
+)
+
+NEWSLETTER_NEGATION_REGEX = re.compile(
+    r"\b(?:no|not|without|never|don't|do\s+not)\s+(?:send\w*\s+|subscribe\w*\s+|have\s+|offer\w*\s+|join\w*\s+|use\s+for\s+)?(?:any\s+)?(?:newsletter|marketing\s+emails?|promotional\s+emails?|mailing\s+list)\b",
     re.I,
 )
 
@@ -104,6 +113,18 @@ DISCOUNT_NEGATION_REGEX = re.compile(
 # Negation phrases that invalidate nearby promo/coupon code claims
 CODE_NEGATION_REGEX = re.compile(
     r"\b(?:no|not|without|never|don't|do\s+not)\s+(?:need\w*\s+|require\w*\s+|offer\w*\s+|have\s+|accept\w*\s+|provide\s+)?(?:any\s+)?(?:promo(?:tion)?\s*codes?|discount\s*codes?|coupon\s*codes?|coupons?)\b",
+    re.I,
+)
+
+# Expired / ended offer phrasing must NOT be promoted to currently active FOUND offers
+EXPIRED_OFFER_REGEX = re.compile(
+    r"\b(?:expired|ended|no\s+longer\s+(?:valid|active|available)|offer\s+(?:has\s+)?(?:expired|ended|closed)|promo(?:tion)?\s+(?:has\s+)?(?:expired|ended|closed))\b",
+    re.I,
+)
+
+# Ambiguous promotional wording inside dedicated offer fields/popups stays UNVERIFIED
+AMBIGUOUS_OFFER_REGEX = re.compile(
+    r"\b(?:special\s+(?:deal|deals|offer|offers|savings)|seasonal\s+(?:deal|deals|offer|offers|savings)|vip\s+(?:deal|offer|perks)|limited[\s-]+time\s+(?:deal|deals|promo|offer|savings))\b",
     re.I,
 )
 
@@ -168,11 +189,45 @@ def _parse_tristate(val: Any) -> str:
 
 
 @dataclass
+class ObservationScope:
+    """Explicit scope and observation-window provenance for dynamic DOM observations.
+
+    Distinguishes current-page and scanned-page observations from store-wide absence claims,
+    preserving per-page observation windows, inspected URLs, and incomplete coverage flags.
+    """
+
+    scope_type: str = "observed_pages"
+    inspected_page_urls: list[str] = field(default_factory=list)
+    inaccessible_page_urls: list[str] = field(default_factory=list)
+    observation_windows: list[dict[str, Any]] = field(default_factory=list)
+    page_observations: list[dict[str, Any]] = field(default_factory=list)
+    coverage_complete: bool = False
+    exhaustive_absence_claimed: bool = False
+    scope_note: str = (
+        "Observations reflect only inspected accessible pages and recorded observation windows; "
+        "non-observation does not claim exhaustive store-wide absence."
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scope_type": self.scope_type,
+            "inspected_page_urls": list(self.inspected_page_urls),
+            "inaccessible_page_urls": list(self.inaccessible_page_urls),
+            "observation_windows": list(self.observation_windows),
+            "page_observations": list(self.page_observations),
+            "coverage_complete": self.coverage_complete,
+            "exhaustive_absence_claimed": self.exhaustive_absence_claimed,
+            "scope_note": self.scope_note,
+        }
+
+
+@dataclass
 class ExtractedObservations:
     """Represents mapped dynamic DOM observation signals adhering to EvidenceRecord contract."""
 
     records: dict[str, EvidenceRecord] = field(default_factory=dict)
     internal_records: dict[str, EvidenceRecord] = field(default_factory=dict)
+    scope: ObservationScope | None = None
 
     @property
     def email_signup_observed(self) -> bool:
@@ -249,9 +304,26 @@ class ObservationExtractor:
         visible_evidence = [v.strip() for v in (visible_page_evidence or ()) if isinstance(v, str) and v.strip()]
 
         if observation_metadata is None and not visible_evidence:
-            return self._build_status_result(
+            empty_res = self._build_status_result(
                 EvidenceStatus.NOT_OBSERVED, source_url, observed_at
             )
+            empty_res.scope = ObservationScope(
+                scope_type="current_page",
+                inspected_page_urls=[source_url] if source_url else [],
+                inaccessible_page_urls=[],
+                observation_windows=[
+                    {
+                        "source_url": source_url,
+                        "observed_at": observed_at.isoformat(),
+                        "window_complete": True,
+                    }
+                ]
+                if source_url
+                else [],
+                coverage_complete=bool(source_url),
+                exhaustive_absence_claimed=False,
+            )
+            return empty_res
 
         # 1. Unpack metadata safely
         obs = observation_metadata
@@ -266,9 +338,12 @@ class ObservationExtractor:
         labels: list[str] = self._get_str_list(obs, "observed_input_labels")
         extra: dict[str, Any] = self._get_extra_dict(obs)
 
-        # Propagate UNKNOWN from D2 scroll_observation signals if scroll window was incomplete
+        # Propagate UNKNOWN from D2 scroll_observation signals or incomplete window / inspection error
         scroll_obs = extra.get("scroll_observation")
+        window_complete = True
         if isinstance(scroll_obs, dict):
+            if scroll_obs.get("window_complete") is False:
+                window_complete = False
             scroll_signals = scroll_obs.get("signals")
             if isinstance(scroll_signals, dict):
                 if nl_state == "not_observed" and str(scroll_signals.get("newsletter_form", "")).lower() == "unknown":
@@ -281,6 +356,50 @@ class ObservationExtractor:
                     popup_state = "unknown"
                 if modal_state == "not_observed" and str(scroll_signals.get("dialog_modal", "")).lower() == "unknown":
                     modal_state = "unknown"
+
+        has_readiness_failure = False
+        pr = extra.get("page_readiness")
+        if isinstance(pr, str) and pr.strip().lower() in ("incomplete", "timeout", "timed_out", "error", "failed"):
+            has_readiness_failure = True
+        elif isinstance(pr, dict):
+            pr_status = str(pr.get("status", "")).strip().lower()
+            if (
+                pr.get("timed_out") is True
+                or pr.get("settle_timed_out") is True
+                or pr.get("incomplete") is True
+                or pr.get("ready") is False
+                or pr_status in ("incomplete", "timeout", "timed_out", "error", "failed")
+            ):
+                has_readiness_failure = True
+
+        has_diag_failure = bool(
+            extra.get("inspection_error")
+            or extra.get("deadline_timeout")
+            or extra.get("crawl_error")
+            or has_readiness_failure
+        )
+        if not window_complete or has_diag_failure:
+            if nl_state == "not_observed":
+                nl_state = "unknown"
+            if email_state == "not_observed":
+                email_state = "unknown"
+            if phone_state == "not_observed":
+                phone_state = "unknown"
+            if popup_state == "not_observed":
+                popup_state = "unknown"
+            if modal_state == "not_observed":
+                modal_state = "unknown"
+
+        window_entry: dict[str, Any] = {
+            "source_url": source_url,
+            "observed_at": observed_at.isoformat(),
+            "window_complete": window_complete and not has_diag_failure,
+        }
+        if isinstance(scroll_obs, dict):
+            window_entry["scroll_observation"] = dict(scroll_obs)
+        for diag_key in ("page_readiness", "deadline_timeout", "inspection_error", "crawl_error"):
+            if diag_key in extra and extra[diag_key] is not None:
+                window_entry[diag_key] = extra[diag_key]
 
         records_map: dict[str, EvidenceRecord] = {}
         internal_map: dict[str, EvidenceRecord] = {}
@@ -322,7 +441,31 @@ class ObservationExtractor:
             popup_state, labels, extra, visible_evidence, source_url, observed_at
         )
 
-        return ExtractedObservations(records=records_map, internal_records=internal_map)
+        page_obs_entry = self._build_page_observation_summary(
+            source_url=source_url,
+            observed_at=observed_at,
+            records_map=records_map,
+            internal_map=internal_map,
+            window_complete=window_complete and not has_diag_failure,
+        )
+
+        scope = ObservationScope(
+            scope_type="current_page",
+            inspected_page_urls=[source_url] if source_url else [],
+            inaccessible_page_urls=[],
+            observation_windows=[window_entry] if (source_url or scroll_obs or has_diag_failure) else [],
+            page_observations=[page_obs_entry] if source_url else [],
+            coverage_complete=window_complete and not has_diag_failure,
+            exhaustive_absence_claimed=False,
+            scope_note=(
+                "Current-page observation within recorded browser window; "
+                "non-observation does not assert store-wide absence."
+                if (window_complete and not has_diag_failure)
+                else "Incomplete observation window or page inspection error; non-positive signals preserved as Unverified."
+            ),
+        )
+
+        return ExtractedObservations(records=records_map, internal_records=internal_map, scope=scope)
 
     def extract_from_crawl_record(self, record: Any) -> ExtractedObservations:
         """Extract observations from a D2 CrawlRecord object, dict, or duck-type."""
@@ -330,7 +473,7 @@ class ObservationExtractor:
         if record is None:
             return self._build_status_result(EvidenceStatus.NOT_OBSERVED, "", now)
 
-        # Source URL
+        # Source URL (preserve canonical_url priority per Day 10 contract)
         source_url = getattr(record, "canonical_url", "") or getattr(record, "source_url", "")
         if not source_url and isinstance(record, dict):
             source_url = record.get("canonical_url") or record.get("source_url", "")
@@ -348,25 +491,76 @@ class ObservationExtractor:
 
         inaccessible_status = map_access_state(access_state)
         if inaccessible_status is not None:
-            return self._build_status_result(inaccessible_status, source_url, observed_at)
+            res_inacc = self._build_status_result(inaccessible_status, source_url, observed_at)
+            res_inacc.scope = ObservationScope(
+                scope_type="current_page",
+                inspected_page_urls=[],
+                inaccessible_page_urls=[source_url] if source_url else [],
+                observation_windows=[],
+                coverage_complete=False,
+                exhaustive_absence_claimed=False,
+                scope_note="Page was not accessible for dynamic observation; non-observation cannot be inferred.",
+            )
+            return res_inacc
 
         # Observation metadata
         obs_meta = getattr(record, "observation_metadata", None)
         if obs_meta is None and isinstance(record, dict):
             obs_meta = record.get("observation_metadata")
 
+        rendered_html = getattr(record, "rendered_html", "") or (
+            record.get("rendered_html", "") if isinstance(record, dict) else ""
+        )
+        visible_text = getattr(record, "visible_text", "") or (
+            record.get("visible_text", "") if isinstance(record, dict) else ""
+        )
+
+        # Day 18: Accessible record with no metadata AND no captured HTML/text must not become
+        # a false-negative NOT_OBSERVED; preserve UNAVAILABLE.
+        if (
+            obs_meta is None
+            and (not isinstance(rendered_html, str) or not rendered_html.strip())
+            and (not isinstance(visible_text, str) or not visible_text.strip())
+        ):
+            res_unavail = self._build_status_result(EvidenceStatus.UNAVAILABLE, source_url, observed_at)
+            res_unavail.scope = ObservationScope(
+                scope_type="current_page",
+                inspected_page_urls=[],
+                inaccessible_page_urls=[source_url] if source_url else [],
+                observation_windows=[],
+                coverage_complete=False,
+                exhaustive_absence_claimed=False,
+                scope_note="Accessible record lacked rendered HTML, visible text, and observation_metadata.",
+            )
+            return res_unavail
+
         # Available visible page evidence where appropriate
         visible_evidence = self._extract_visible_page_evidence(record, obs_meta)
 
-        return self.extract_from_observation_metadata(
+        res = self.extract_from_observation_metadata(
             observation_metadata=obs_meta,
             source_url=source_url,
             observed_at=observed_at,
             visible_page_evidence=visible_evidence,
         )
+        if res.scope:
+            page_type = getattr(record, "page_type", None) or (
+                record.get("page_type") if isinstance(record, dict) else None
+            )
+            pt_str = page_type.value if isinstance(page_type, Enum) else str(page_type or "")
+            if pt_str:
+                if res.scope.observation_windows:
+                    res.scope.observation_windows[0]["page_type"] = pt_str
+                if res.scope.page_observations:
+                    res.scope.page_observations[0]["page_type"] = pt_str
+        return res
 
-    def extract_from_crawl_records(self, records: Iterable[Any]) -> ExtractedObservations:
-        """Aggregate observations across multiple CrawlRecords preserving positive evidence."""
+    def extract_from_crawl_records(
+        self,
+        records: Iterable[Any],
+        manifest: Any = None,
+    ) -> ExtractedObservations:
+        """Aggregate observations across multiple CrawlRecords preserving positive evidence & scope."""
         now = datetime.now(timezone.utc)
         record_list = list(records or [])
         if not record_list:
@@ -384,6 +578,12 @@ class ObservationExtractor:
         has_error = False
 
         accessible_results: list[ExtractedObservations] = []
+        inspected_urls: list[str] = []
+        inaccessible_urls: list[str] = []
+        observation_windows: list[dict[str, Any]] = []
+        page_observations: list[dict[str, Any]] = []
+        has_incomplete_window = False
+        has_usable_observation_capture = False
 
         for rec in record_list:
             rec_url = getattr(rec, "canonical_url", "") or getattr(rec, "source_url", "")
@@ -409,27 +609,68 @@ class ObservationExtractor:
             if inaccessible_status is None:
                 has_accessible = True
                 ext_res = self.extract_from_crawl_record(rec)
-                accessible_results.append(ext_res)
-                if not best_source_url and ext_res.records:
-                    first_rec = next(iter(ext_res.records.values()))
-                    best_source_url = first_rec.source_url
-            elif inaccessible_status == EvidenceStatus.BLOCKED:
-                has_blocked = True
-                if not blocked_source_url and rec_url:
-                    blocked_source_url = rec_url
-            elif inaccessible_status == EvidenceStatus.UNAVAILABLE:
-                has_unavailable = True
-                if not unavailable_source_url and rec_url:
-                    unavailable_source_url = rec_url
-            elif inaccessible_status == EvidenceStatus.ERROR:
-                has_error = True
-                if not error_source_url and rec_url:
-                    error_source_url = rec_url
+                # Distinguish missing capture (all records UNAVAILABLE) from real observations
+                if all(r.status == EvidenceStatus.UNAVAILABLE for r in ext_res.records.values()):
+                    has_unavailable = True
+                    if rec_url and rec_url not in inaccessible_urls:
+                        inaccessible_urls.append(rec_url)
+                    if not unavailable_source_url and rec_url:
+                        unavailable_source_url = rec_url
+                else:
+                    has_usable_observation_capture = True
+                    accessible_results.append(ext_res)
+                    if rec_url and rec_url not in inspected_urls:
+                        inspected_urls.append(rec_url)
+                    if ext_res.scope:
+                        observation_windows.extend(ext_res.scope.observation_windows)
+                        page_observations.extend(ext_res.scope.page_observations)
+                        if not ext_res.scope.coverage_complete:
+                            has_incomplete_window = True
+                    if not best_source_url and ext_res.records:
+                        first_rec = next(iter(ext_res.records.values()))
+                        best_source_url = first_rec.source_url
+            else:
+                if rec_url and rec_url not in inaccessible_urls:
+                    inaccessible_urls.append(rec_url)
+                if inaccessible_status == EvidenceStatus.BLOCKED:
+                    has_blocked = True
+                    if not blocked_source_url and rec_url:
+                        blocked_source_url = rec_url
+                elif inaccessible_status == EvidenceStatus.UNAVAILABLE:
+                    has_unavailable = True
+                    if not unavailable_source_url and rec_url:
+                        unavailable_source_url = rec_url
+                elif inaccessible_status == EvidenceStatus.ERROR:
+                    has_error = True
+                    if not error_source_url and rec_url:
+                        error_source_url = rec_url
 
         effective_time = earliest_time if earliest_time is not None else now
 
-        # If no records were accessible: Blocked > Unavailable > Error
-        if not has_accessible:
+        # Check manifest completeness so incomplete crawls are clearly flagged
+        manifest_incomplete = False
+        if manifest is not None:
+            skipped = getattr(manifest, "skipped_urls", None) or (
+                manifest.get("skipped_urls") if isinstance(manifest, dict) else None
+            )
+            failed = getattr(manifest, "failed_urls", None) or (
+                manifest.get("failed_urls") if isinstance(manifest, dict) else None
+            )
+            total_disc = getattr(manifest, "total_discovered", None)
+            if total_disc is None and isinstance(manifest, dict):
+                total_disc = manifest.get("total_discovered")
+            if skipped or failed or (isinstance(total_disc, int) and total_disc > len(inspected_urls)):
+                manifest_incomplete = True
+
+        coverage_complete = bool(
+            has_usable_observation_capture
+            and not inaccessible_urls
+            and not has_incomplete_window
+            and not manifest_incomplete
+        )
+
+        # If no records had usable accessible observation capture: Blocked > Unavailable > Error
+        if not has_accessible or not has_usable_observation_capture:
             if has_blocked:
                 aggregate_status = EvidenceStatus.BLOCKED
                 inaccessible_url = blocked_source_url or first_source_url
@@ -440,9 +681,19 @@ class ObservationExtractor:
                 aggregate_status = EvidenceStatus.ERROR
                 inaccessible_url = error_source_url or first_source_url
 
-            return self._build_status_result(
+            inacc_bundle = self._build_status_result(
                 aggregate_status, inaccessible_url, effective_time
             )
+            inacc_bundle.scope = ObservationScope(
+                scope_type="observed_pages",
+                inspected_page_urls=[],
+                inaccessible_page_urls=inaccessible_urls,
+                observation_windows=[],
+                coverage_complete=False,
+                exhaustive_absence_claimed=False,
+                scope_note="No accessible pages with usable HTML or observation metadata were available.",
+            )
+            return inacc_bundle
 
         # Aggregate across accessible results without losing positive evidence
         combined_records = self._aggregate_field_group(
@@ -458,7 +709,27 @@ class ObservationExtractor:
             effective_time,
         )
 
-        return ExtractedObservations(records=combined_records, internal_records=combined_internal)
+        scope = ObservationScope(
+            scope_type="current_page" if len(inspected_urls) == 1 and not inaccessible_urls else "observed_pages",
+            inspected_page_urls=inspected_urls,
+            inaccessible_page_urls=inaccessible_urls,
+            observation_windows=observation_windows,
+            page_observations=page_observations,
+            coverage_complete=coverage_complete,
+            exhaustive_absence_claimed=False,
+            scope_note=(
+                "Observations reflect inspected accessible pages within recorded browser windows; "
+                "conditional overlays not triggered during those windows are not claimed absent store-wide."
+                if coverage_complete
+                else "Partial crawl or incomplete observation window coverage; negative findings are scoped only to successfully scanned pages."
+            ),
+        )
+
+        return ExtractedObservations(
+            records=combined_records,
+            internal_records=combined_internal,
+            scope=scope,
+        )
 
     def _aggregate_field_group(
         self,
@@ -543,9 +814,12 @@ class ObservationExtractor:
         records = getattr(crawl_bundle, "records", None) or (
             crawl_bundle.get("records") if isinstance(crawl_bundle, dict) else None
         )
+        manifest = getattr(crawl_bundle, "manifest", None) or (
+            crawl_bundle.get("manifest") if isinstance(crawl_bundle, dict) else None
+        )
         if records is None and isinstance(crawl_bundle, (list, tuple)):
             records = crawl_bundle
-        return self.extract_from_crawl_records(records or [])
+        return self.extract_from_crawl_records(records or [], manifest=manifest)
 
     # -------------------------------------------------------------------------
     # Helpers for Unpacking & Visible Page Evidence
@@ -651,6 +925,46 @@ class ObservationExtractor:
     # Internal Field Mappers
     # -------------------------------------------------------------------------
 
+    def _build_page_observation_summary(
+        self,
+        *,
+        source_url: str,
+        observed_at: datetime,
+        records_map: dict[str, EvidenceRecord],
+        internal_map: dict[str, EvidenceRecord],
+        window_complete: bool,
+    ) -> dict[str, Any]:
+        """Create a compact per-page observation summary retaining source URL and status provenance."""
+        return {
+            "source_url": source_url,
+            "observed_at": observed_at.isoformat(),
+            "window_complete": window_complete,
+            "has_email_popup": status_to_db_value(records_map["has_email_popup"].status)
+            if "has_email_popup" in records_map
+            else "not_observed",
+            "has_sms_optin": status_to_db_value(records_map["has_sms_optin"].status)
+            if "has_sms_optin" in records_map
+            else "not_observed",
+            "signup_popup": status_to_db_value(internal_map["signup.popup"].status)
+            if "signup.popup" in internal_map
+            else "not_observed",
+            "has_discount_offer": status_to_db_value(records_map["has_discount_offer"].status)
+            if "has_discount_offer" in records_map
+            else "not_observed",
+            "discount_text_sample": (
+                records_map["discount_text_sample"].value
+                if "discount_text_sample" in records_map
+                and records_map["discount_text_sample"].status == EvidenceStatus.FOUND
+                else None
+            ),
+            "promotion_discount_code": (
+                internal_map["promotion.discount_code"].value
+                if "promotion.discount_code" in internal_map
+                and internal_map["promotion.discount_code"].status == EvidenceStatus.FOUND
+                else None
+            ),
+        }
+
     def _map_email_signup(
         self,
         nl_state: str,
@@ -661,8 +975,10 @@ class ObservationExtractor:
         observed_at: datetime,
     ) -> EvidenceRecord:
         """Map newsletter_form, email_input, and action/label context to has_email_popup."""
-        combined_text = " ".join(actions + labels)
-        has_newsletter_context = bool(NEWSLETTER_KEYWORDS.search(combined_text))
+        has_newsletter_context = any(
+            not NEWSLETTER_NEGATION_REGEX.search(item) and NEWSLETTER_KEYWORDS.search(item)
+            for item in actions + labels
+        )
 
         if nl_state == "observed":
             return EvidenceRecord(
@@ -937,8 +1253,21 @@ class ObservationExtractor:
                     ),
                 )
 
-        # Promotional popup observed or UNKNOWN without readable discount terms -> UNVERIFIED (value=None)
-        if popup_state in ("observed", "unknown") or modal_state == "unknown":
+        # Ambiguous or expired promotional text in popup / explicit promo fields -> UNVERIFIED (value=None)
+        has_ambiguous_or_expired = any(
+            not DISCOUNT_NEGATION_REGEX.search(txt)
+            and (EXPIRED_OFFER_REGEX.search(txt) or AMBIGUOUS_OFFER_REGEX.search(txt))
+            for txt in dom_candidates
+        )
+        if not has_ambiguous_or_expired and popup_state == "observed":
+            has_ambiguous_or_expired = any(
+                not DISCOUNT_NEGATION_REGEX.search(txt)
+                and (EXPIRED_OFFER_REGEX.search(txt) or AMBIGUOUS_OFFER_REGEX.search(txt))
+                for txt in visible_evidence
+            )
+
+        # Promotional popup observed, UNKNOWN, or expired/ambiguous promo text -> UNVERIFIED (value=None)
+        if popup_state in ("observed", "unknown") or modal_state == "unknown" or has_ambiguous_or_expired:
             return (
                 EvidenceRecord(
                     field="has_discount_offer",
@@ -1057,7 +1386,7 @@ class ObservationExtractor:
         )
 
     def _extract_offer_snippet(self, text: str) -> str | None:
-        if not text or DISCOUNT_NEGATION_REGEX.search(text):
+        if not text or DISCOUNT_NEGATION_REGEX.search(text) or EXPIRED_OFFER_REGEX.search(text):
             return None
         m = DISCOUNT_OFFER_REGEX.search(text)
         if not m:
@@ -1069,7 +1398,12 @@ class ObservationExtractor:
         return matched_offer
 
     def _extract_code_from_text(self, text: str) -> str | None:
-        if not text or DISCOUNT_NEGATION_REGEX.search(text) or CODE_NEGATION_REGEX.search(text):
+        if (
+            not text
+            or DISCOUNT_NEGATION_REGEX.search(text)
+            or CODE_NEGATION_REGEX.search(text)
+            or EXPIRED_OFFER_REGEX.search(text)
+        ):
             return None
         for m in DISCOUNT_CODE_EXPLICIT_REGEX.finditer(text):
             raw_cand = next((g for g in m.groups() if g is not None), None)

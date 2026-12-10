@@ -51,6 +51,7 @@ from scraper_detection.extraction.dom_product_extractor import (
 from scraper_detection.extraction.observation_extractor import (
     ExtractedObservations,
     ObservationExtractor,
+    ObservationScope,
 )
 from scraper_detection.extraction.product_extractor import (
     ExtractedProduct,
@@ -70,8 +71,70 @@ from scraper_detection.schemas.evidence import (
     EvidenceRecord,
     EvidenceStatus,
     SocialLinkRecord,
+    map_access_state,
+    parse_http_url,
     status_to_db_value,
 )
+
+
+@dataclass
+class ExtractionCoverage:
+    """Day 19 coverage and quality instrumentation for a store extraction run.
+
+    Tracks observed crawl coverage, sample sizes, field status breakdown, and
+    parse errors without reducing extraction quality to one misleading percentage.
+    """
+
+    pages_seen: int = 0
+    pages_accessible: int = 0
+    pages_blocked: int = 0
+    pages_unavailable: int = 0
+    pages_error: int = 0
+    pages_missing_html: int = 0
+    manifest_total_discovered: int | None = None
+    manifest_selected_count: int | None = None
+    manifest_skipped_count: int = 0
+    manifest_failed_count: int = 0
+    products_sampled: int = 0
+    priced_products_sampled: int = 0
+    fields_found: int = 0
+    fields_not_observed: int = 0
+    fields_unverified: int = 0
+    fields_unavailable: int = 0
+    fields_blocked: int = 0
+    fields_error: int = 0
+    field_status_counts: dict[str, int] = field(default_factory=dict)
+    field_names_found: list[str] = field(default_factory=list)
+    field_names_not_observed: list[str] = field(default_factory=list)
+    parse_errors: list[dict[str, Any]] = field(default_factory=list)
+    parse_error_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pages_seen": self.pages_seen,
+            "pages_accessible": self.pages_accessible,
+            "pages_blocked": self.pages_blocked,
+            "pages_unavailable": self.pages_unavailable,
+            "pages_error": self.pages_error,
+            "pages_missing_html": self.pages_missing_html,
+            "manifest_total_discovered": self.manifest_total_discovered,
+            "manifest_selected_count": self.manifest_selected_count,
+            "manifest_skipped_count": self.manifest_skipped_count,
+            "manifest_failed_count": self.manifest_failed_count,
+            "products_sampled": self.products_sampled,
+            "priced_products_sampled": self.priced_products_sampled,
+            "fields_found": self.fields_found,
+            "fields_not_observed": self.fields_not_observed,
+            "fields_unverified": self.fields_unverified,
+            "fields_unavailable": self.fields_unavailable,
+            "fields_blocked": self.fields_blocked,
+            "fields_error": self.fields_error,
+            "field_status_counts": dict(self.field_status_counts),
+            "field_names_found": list(self.field_names_found),
+            "field_names_not_observed": list(self.field_names_not_observed),
+            "parse_errors": list(self.parse_errors),
+            "parse_error_count": self.parse_error_count,
+        }
 
 
 @dataclass
@@ -93,6 +156,7 @@ class StoreExtractionResult:
     reviews: ReviewDetectionResult | None = None
     observations: ExtractedObservations | None = None
     statistics: ProductStatistics | None = None
+    coverage: ExtractionCoverage | None = None
     evidence_records: list[EvidenceRecord] = field(default_factory=list)
     detected_technologies: list[DetectedTechnologyRecord] = field(default_factory=list)
     social_links: list[SocialLinkRecord] = field(default_factory=list)
@@ -211,6 +275,16 @@ class StoreExtractionResult:
             "social_links": [
                 s.to_dict() for s in self.social_links
             ],
+            "observation_scope": (
+                self.observations.scope.to_dict()
+                if self.observations is not None and self.observations.scope is not None
+                else None
+            ),
+            "coverage": (
+                self.coverage.to_dict()
+                if self.coverage is not None
+                else None
+            ),
             "total_evidence_records": len(self.evidence_records),
         }
 
@@ -279,11 +353,23 @@ class D3ExtractionPipeline:
         # 7. Run Review App Detection across records
         review_result = self.review_detector.detect_from_crawl_records(records)
 
-        # 8. Run Observation Signal Mapping across records
-        obs_result = self.observation_extractor.extract_from_crawl_records(records)
+        # 8. Run Observation Signal Mapping across records with manifest coverage context
+        obs_result = self.observation_extractor.extract_from_crawl_records(
+            records, manifest=manifest
+        )
 
         # 9. Run Product Extraction (JSON-LD first, DOM fallback) across accessible records
-        all_products = self._extract_products_from_records(records)
+        product_parse_errors: list[dict[str, Any]] = []
+        all_products = self._extract_products_from_records(
+            records, parse_errors_out=product_parse_errors
+        )
+
+        # Collect parse and diagnostic inspection errors for Day 18 / Day 19 coverage
+        parse_errors: list[dict[str, Any]] = [
+            *getattr(self.store_extractor, "last_parse_errors", []),
+            *product_parse_errors,
+            *self._collect_diagnostic_errors(records),
+        ]
 
         # 9b. Compute Day 11 Product Statistics (sampled vs authoritative)
         statistics_result = self.statistics_extractor.extract_statistics(
@@ -291,6 +377,7 @@ class D3ExtractionPipeline:
             records=records,
             manifest=manifest,
             base_url=base_url,
+            parse_errors=parse_errors,
         )
 
         # 10. Assemble canonical DB-aligned EvidenceRecord collection
@@ -319,11 +406,13 @@ class D3ExtractionPipeline:
         for stat_rec in statistics_result.records.values():
             evidence_records.append(stat_rec)
 
-        # Ensure every produced evidence record has a non-empty source_url
-        if base_url:
+        # Ensure every produced evidence record has a non-empty valid source_url when base_url is valid
+        parsed_base = parse_http_url(base_url)
+        fallback_url = parsed_base[0] if parsed_base is not None else ""
+        if fallback_url:
             for ev in evidence_records:
                 if not ev.source_url:
-                    ev.source_url = base_url
+                    ev.source_url = fallback_url
 
         # 11. Assemble DB-compatible detected_technologies records
         raw_technologies: list[DetectedTechnologyRecord] = [
@@ -339,13 +428,13 @@ class D3ExtractionPipeline:
             if key in seen_techs:
                 continue
             seen_techs.add(key)
-            if not tech.source_url and base_url:
+            if not tech.source_url and fallback_url:
                 tech = DetectedTechnologyRecord(
                     category=tech.category,
                     name=tech.name,
                     confidence=tech.confidence,
                     evidence=tech.evidence,
-                    source_url=base_url,
+                    source_url=fallback_url,
                 )
             detected_technologies.append(tech)
 
@@ -355,20 +444,29 @@ class D3ExtractionPipeline:
             marketing_result=marketing_result,
             sms_result=sms_result,
             review_result=review_result,
-            base_url=base_url,
+            base_url=fallback_url,
         )
 
         # 12. Assemble DB-compatible social_links records
         social_links: list[SocialLinkRecord] = []
         for s_link in cs_result.social_links:
-            if not s_link.source_url and base_url:
+            if not s_link.source_url and fallback_url:
                 s_link = SocialLinkRecord(
                     platform=s_link.platform,
                     url=s_link.url,
                     follower_count=s_link.follower_count,
-                    source_url=base_url,
+                    source_url=fallback_url,
                 )
             social_links.append(s_link)
+
+        coverage = self._build_extraction_coverage(
+            records=records,
+            manifest=manifest,
+            all_products=all_products,
+            statistics_result=statistics_result,
+            evidence_records=evidence_records,
+            parse_errors=parse_errors,
+        )
 
         return StoreExtractionResult(
             base_url=base_url,
@@ -382,10 +480,146 @@ class D3ExtractionPipeline:
             reviews=review_result,
             observations=obs_result,
             statistics=statistics_result,
+            coverage=coverage,
             evidence_records=evidence_records,
             detected_technologies=detected_technologies,
             social_links=social_links,
             technology_profile=technology_profile,
+        )
+
+    def _collect_diagnostic_errors(self, records: Sequence[Any]) -> list[dict[str, Any]]:
+        """Collect D2 crawl/inspection errors reported inside observation_metadata.extra_signals."""
+        collected: list[dict[str, Any]] = []
+        for rec in records:
+            obs_meta = getattr(rec, "observation_metadata", None)
+            if obs_meta is None and isinstance(rec, dict):
+                obs_meta = rec.get("observation_metadata")
+            if obs_meta is None:
+                continue
+            extra = getattr(obs_meta, "extra_signals", None)
+            if extra is None and isinstance(obs_meta, dict):
+                extra = obs_meta.get("extra_signals")
+            if not isinstance(extra, dict):
+                continue
+            src = getattr(rec, "source_url", "") or getattr(rec, "canonical_url", "")
+            if not src and isinstance(rec, dict):
+                src = rec.get("source_url") or rec.get("canonical_url", "")
+            for err_key in ("inspection_error", "crawl_error", "deadline_timeout"):
+                val = extra.get(err_key)
+                if val:
+                    collected.append(
+                        {"stage": err_key, "source_url": str(src or ""), "error": str(val)}
+                    )
+        return collected
+
+    def _build_extraction_coverage(
+        self,
+        records: Sequence[Any],
+        manifest: Any,
+        all_products: Sequence[ExtractedProduct],
+        statistics_result: ProductStatistics,
+        evidence_records: Sequence[EvidenceRecord],
+        parse_errors: Sequence[dict[str, Any]],
+    ) -> ExtractionCoverage:
+        """Assemble Day 19 coverage and quality instrumentation without single-percentage collapse."""
+        pages_accessible = 0
+        pages_blocked = 0
+        pages_unavailable = 0
+        pages_error = 0
+        pages_missing_html = 0
+
+        for rec in records:
+            acc = getattr(rec, "access_state", None)
+            if acc is None and isinstance(rec, dict):
+                acc = rec.get("access_state")
+            inacc = map_access_state(acc)
+            if inacc is None:
+                pages_accessible += 1
+                r_html = getattr(rec, "rendered_html", "") or (
+                    rec.get("rendered_html", "") if isinstance(rec, dict) else ""
+                )
+                r_txt = getattr(rec, "visible_text", "") or (
+                    rec.get("visible_text", "") if isinstance(rec, dict) else ""
+                )
+                if (not isinstance(r_html, str) or not r_html.strip()) and (
+                    not isinstance(r_txt, str) or not r_txt.strip()
+                ):
+                    pages_missing_html += 1
+            elif inacc == EvidenceStatus.BLOCKED:
+                pages_blocked += 1
+            elif inacc == EvidenceStatus.UNAVAILABLE:
+                pages_unavailable += 1
+            elif inacc == EvidenceStatus.ERROR:
+                pages_error += 1
+
+        manifest_total: int | None = None
+        manifest_selected: int | None = None
+        manifest_skipped = 0
+        manifest_failed = 0
+        if manifest is not None:
+            td = getattr(manifest, "total_discovered", None)
+            if td is None and isinstance(manifest, dict):
+                td = manifest.get("total_discovered")
+            if isinstance(td, int):
+                manifest_total = td
+            sel = getattr(manifest, "selected_urls", None)
+            if sel is None and isinstance(manifest, dict):
+                sel = manifest.get("selected_urls")
+            if isinstance(sel, (list, tuple)):
+                manifest_selected = len(sel)
+            sk = getattr(manifest, "skipped_urls", None)
+            if sk is None and isinstance(manifest, dict):
+                sk = manifest.get("skipped_urls")
+            if isinstance(sk, (list, tuple)):
+                manifest_skipped = len(sk)
+            fl = getattr(manifest, "failed_urls", None)
+            if fl is None and isinstance(manifest, dict):
+                fl = manifest.get("failed_urls")
+            if isinstance(fl, (list, tuple)):
+                manifest_failed = len(fl)
+
+        status_counts: dict[str, int] = {
+            "found": 0,
+            "not_observed": 0,
+            "unverified": 0,
+            "unavailable": 0,
+            "blocked": 0,
+            "error": 0,
+        }
+        names_found: list[str] = []
+        names_not_observed: list[str] = []
+        for ev in evidence_records:
+            db_st = status_to_db_value(ev.status)
+            status_counts[db_st] = status_counts.get(db_st, 0) + 1
+            if ev.status == EvidenceStatus.FOUND:
+                names_found.append(ev.field)
+            elif ev.status == EvidenceStatus.NOT_OBSERVED:
+                names_not_observed.append(ev.field)
+
+        return ExtractionCoverage(
+            pages_seen=len(records),
+            pages_accessible=pages_accessible,
+            pages_blocked=pages_blocked,
+            pages_unavailable=pages_unavailable,
+            pages_error=pages_error,
+            pages_missing_html=pages_missing_html,
+            manifest_total_discovered=manifest_total,
+            manifest_selected_count=manifest_selected,
+            manifest_skipped_count=manifest_skipped,
+            manifest_failed_count=manifest_failed,
+            products_sampled=len(all_products),
+            priced_products_sampled=statistics_result.priced_sample_size,
+            fields_found=status_counts["found"],
+            fields_not_observed=status_counts["not_observed"],
+            fields_unverified=status_counts["unverified"],
+            fields_unavailable=status_counts["unavailable"],
+            fields_blocked=status_counts["blocked"],
+            fields_error=status_counts["error"],
+            field_status_counts=status_counts,
+            field_names_found=names_found,
+            field_names_not_observed=names_not_observed,
+            parse_errors=list(parse_errors),
+            parse_error_count=len(parse_errors),
         )
 
     def _build_technology_profile(
@@ -512,6 +746,7 @@ class D3ExtractionPipeline:
     def _extract_products_from_records(
         self,
         records: Sequence[Any],
+        parse_errors_out: list[dict[str, Any]] | None = None,
     ) -> list[ExtractedProduct]:
         """Extract products from accessible records, prioritizing JSON-LD over DOM."""
         combined_products: list[ExtractedProduct] = []
@@ -545,6 +780,8 @@ class D3ExtractionPipeline:
 
             # Step A: Try JSON-LD extraction
             json_ld_prods = self.json_ld_extractor.extract_from_crawl_record(rec)
+            if parse_errors_out is not None:
+                parse_errors_out.extend(getattr(self.json_ld_extractor, "last_parse_errors", []))
 
             # Step B: If JSON-LD found products, accept them
             if json_ld_prods:

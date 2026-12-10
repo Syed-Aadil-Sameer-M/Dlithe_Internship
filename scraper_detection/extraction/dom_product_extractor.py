@@ -25,6 +25,7 @@ from scraper_detection.schemas.evidence import (
     EvidenceMethod,
     EvidenceRecord,
     EvidenceStatus,
+    parse_iso_timestamp,
 )
 
 # Common product card container selectors across e-commerce platforms and standards
@@ -312,7 +313,8 @@ class DOMProductExtractor:
                 products.append(product)
 
         # 4. Fallback for single product pages if no cards found
-        if not products and (page_type in ("product", "product_detail", None)):
+        page_type_norm = page_type.strip().lower() if isinstance(page_type, str) else None
+        if not products and (page_type_norm in ("product", "product_detail", None, "")):
             single_product = self._extract_single_page_product(
                 soup,
                 source_url=source_url,
@@ -416,12 +418,7 @@ class DOMProductExtractor:
         if fetch_ts is None and isinstance(record, dict):
             fetch_ts = record.get("fetch_timestamp")
 
-        observed_at: datetime | None = None
-        if isinstance(fetch_ts, str) and fetch_ts:
-            try:
-                observed_at = datetime.fromisoformat(fetch_ts.replace("Z", "+00:00"))
-            except ValueError:
-                observed_at = None
+        observed_at: datetime | None = parse_iso_timestamp(fetch_ts)
 
         return self.extract_from_html(
             html=html,

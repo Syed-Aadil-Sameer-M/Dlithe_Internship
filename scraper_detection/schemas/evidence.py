@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
+from urllib.parse import urlparse
 
 
 class EvidenceStatus(str, Enum):
@@ -94,6 +95,32 @@ def parse_iso_timestamp(ts: Any) -> datetime | None:
         except (ValueError, TypeError):
             return None
     return None
+
+
+def parse_http_url(raw_url: Any) -> tuple[str, str] | None:
+    """Validate an HTTP/HTTPS URL and return (cleaned_url, normalized_host), or None."""
+    if not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return None
+    try:
+        parsed = urlparse(cleaned)
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    if not parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname or "/" in hostname or "@" in hostname or any(ch.isspace() for ch in hostname):
+        return None
+    try:
+        hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    return cleaned, hostname
 
 
 def confidence_to_tier(confidence: float) -> str:

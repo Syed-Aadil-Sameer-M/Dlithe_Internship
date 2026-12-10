@@ -227,10 +227,66 @@ GENERIC_CATEGORY_NOISE: frozenset[str] = frozenset({
     "website",
     "products",
     "catalog",
+    "collections",
+    "featured",
+    "new arrivals",
+    "best sellers",
+    "sale",
     "uncategorized",
     "other",
     "unknown",
 })
+
+# Single-country ISO-4217 currencies treated ONLY as weak UNVERIFIED clues (never FOUND).
+# Multi-country currencies (USD, EUR, XOF, XAF, etc.) are intentionally excluded.
+SINGLE_COUNTRY_CURRENCY_CLUES: dict[str, str] = {
+    "INR": "IN",
+    "JPY": "JP",
+    "GBP": "GB",
+    "CAD": "CA",
+    "AUD": "AU",
+    "NZD": "NZ",
+    "CHF": "CH",
+    "SEK": "SE",
+    "NOK": "NO",
+    "DKK": "DK",
+    "PLN": "PL",
+    "BRL": "BR",
+    "MXN": "MX",
+    "KRW": "KR",
+    "ZAR": "ZA",
+    "HKD": "HK",
+    "SGD": "SG",
+    "AED": "AE",
+    "SAR": "SA",
+    "TRY": "TR",
+    "THB": "TH",
+}
+
+# Conservative keyword taxonomy for corroborating visible title, description, and about clues.
+CATEGORY_KEYWORD_TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("fashion", ("apparel", "clothing", "streetwear", "menswear", "womenswear", "knitwear", "outerwear", "denim", "activewear", "fashion")),
+    ("footwear", ("footwear", "shoes", "sneakers", "boots", "loafers", "sandals")),
+    ("jewelry", ("jewelry", "jewellery", "necklaces", "bracelets", "earrings", "rings", "fine jewelry")),
+    ("beauty", ("skincare", "cosmetics", "beauty", "makeup", "fragrance", "serum", "haircare", "bodycare")),
+    ("electronics", ("electronics", "headphones", "speakers", "smartphones", "laptop", "laptops", "cameras", "audio gear", "gadgets")),
+    ("home & garden", ("home & garden", "home decor", "ceramic", "pottery", "planters", "bedding", "cookware", "kitchenware", "furniture", "lighting")),
+    ("books", ("bookstore", "bookshop", "books", "novels", "literature", "paperbacks", "hardcovers", "publishing")),
+    ("sports & outdoors", ("outdoor gear", "camping", "hiking", "cycling", "fitness gear", "sporting goods", "athleisure")),
+    ("food & beverage", ("coffee roasters", "specialty coffee", "tea", "chocolate", "snacks", "pantry", "gourmet food", "bakery", "beverages")),
+    ("pet supplies", ("pet supplies", "dog food", "cat toys", "pet accessories", "pet care")),
+    ("toys & games", ("toys", "board games", "puzzles", "action figures")),
+    ("health & wellness", ("supplements", "vitamins", "wellness", "protein powder", "nutrition")),
+    ("art & crafts", ("art prints", "stationery", "craft supplies", "paintings", "yarn")),
+)
+
+DOM_EXPLICIT_UPPER_COUNTRY_CODES: dict[str, str] = {
+    "USA": "US",
+    "U.S.A.": "US",
+    "UK": "GB",
+    "U.K.": "GB",
+    "UAE": "AE",
+}
 
 
 @dataclass
@@ -267,6 +323,7 @@ class StoreExtractor:
 
     def __init__(self, confidence: float = 0.85) -> None:
         self.confidence = confidence
+        self.last_parse_errors: list[dict[str, str]] = []
 
     def extract_from_html(
         self,
@@ -276,6 +333,7 @@ class StoreExtractor:
         page_type: str | None = None,
     ) -> ExtractedStoreDetails:
         """Extract store name and public About/Contact text from HTML string."""
+        self.last_parse_errors = []
         if observed_at is None:
             observed_at = datetime.now(timezone.utc)
 
@@ -285,7 +343,7 @@ class StoreExtractor:
         soup = BeautifulSoup(html, "html.parser")
 
         # 1. Extract Store Name
-        store_name, name_method, name_conf = self._extract_store_name(soup)
+        store_name, name_method, name_conf = self._extract_store_name(soup, source_url=source_url)
 
         # 2. Extract Public About / Contact Text
         about_text, about_method, about_conf = self._extract_about_text(soup, page_type=page_type)
@@ -295,8 +353,10 @@ class StoreExtractor:
             soup, source_url=source_url
         )
 
-        # 4. Extract Store Category (from structured metadata / reliable category evidence only)
-        cat_val, cat_status, cat_method, cat_conf = self._extract_category(soup)
+        # 4. Extract Store Category (from structured metadata / visible category / corroborated clues)
+        cat_val, cat_status, cat_method, cat_conf = self._extract_category(
+            soup, store_name=store_name, about_text=about_text
+        )
 
         records: dict[str, EvidenceRecord] = {}
 
@@ -370,6 +430,7 @@ class StoreExtractor:
 
     def extract_from_crawl_record(self, record: Any) -> ExtractedStoreDetails:
         """Extract store details from a D2 CrawlRecord object, dict, or duck-type."""
+        self.last_parse_errors = []
         if record is None:
             return self._build_empty_result("", datetime.now(timezone.utc))
 
@@ -418,6 +479,19 @@ class StoreExtractor:
         if not html and isinstance(record, dict):
             html = record.get("rendered_html", "")
 
+        visible_text = getattr(record, "visible_text", "")
+        if not visible_text and isinstance(record, dict):
+            visible_text = record.get("visible_text", "")
+
+        # Day 18: Missing HTML and missing visible text on an Accessible record must not
+        # become a false-negative NOT_OBSERVED; mark fields UNAVAILABLE.
+        if (not isinstance(html, str) or not html.strip()) and (
+            not isinstance(visible_text, str) or not visible_text.strip()
+        ):
+            return self._build_empty_result(
+                source_url, observed_at, status=EvidenceStatus.UNAVAILABLE
+            )
+
         page_type = getattr(record, "page_type", None)
         if page_type is None and isinstance(record, dict):
             page_type = record.get("page_type")
@@ -443,9 +517,11 @@ class StoreExtractor:
         record_count = 0
         first_source_url = ""
         has_accessible = False
+        has_accessible_content = False
         has_blocked = False
         has_unavailable = False
         has_error = False
+        accumulated_parse_errors: list[dict[str, str]] = []
 
         # Initialize defaults
         for fld in SUPPORTED_STORE_FIELDS:
@@ -480,6 +556,16 @@ class StoreExtractor:
             inaccessible_status = map_access_state(access_state)
             if inaccessible_status is None:
                 has_accessible = True
+                rec_html = getattr(rec, "rendered_html", "") or (
+                    rec.get("rendered_html", "") if isinstance(rec, dict) else ""
+                )
+                rec_vtext = getattr(rec, "visible_text", "") or (
+                    rec.get("visible_text", "") if isinstance(rec, dict) else ""
+                )
+                if (isinstance(rec_html, str) and rec_html.strip()) or (
+                    isinstance(rec_vtext, str) and rec_vtext.strip()
+                ):
+                    has_accessible_content = True
             elif inaccessible_status == EvidenceStatus.BLOCKED:
                 has_blocked = True
             elif inaccessible_status == EvidenceStatus.UNAVAILABLE:
@@ -494,6 +580,7 @@ class StoreExtractor:
                 first_source_url = src
 
             extracted = self.extract_from_crawl_record(rec)
+            accumulated_parse_errors.extend(self.last_parse_errors)
             # Update store.name if not found yet or higher confidence
             if extracted.is_found("store.name"):
                 if combined_records["store.name"].value is None or extracted["store.name"].confidence > combined_records["store.name"].confidence:
@@ -510,7 +597,9 @@ class StoreExtractor:
                 if "category" in extracted:
                     category_candidates.append(extracted["category"])
 
-        if has_accessible:
+        self.last_parse_errors = accumulated_parse_errors
+
+        if has_accessible and has_accessible_content:
             combined_records["country_code"] = self._aggregate_store_field(
                 field_name="country_code",
                 candidates=country_candidates,
@@ -526,12 +615,12 @@ class StoreExtractor:
 
         effective_time = earliest_time if earliest_time is not None else now
 
-        # If no records were accessible, aggregate by priority:
-        # Blocked > Unavailable > Error
-        if record_count > 0 and not has_accessible:
+        # If no records had accessible parseable content, aggregate by priority:
+        # Blocked > Unavailable > Error (with missing accessible content treated as Unavailable)
+        if record_count > 0 and (not has_accessible or not has_accessible_content):
             if has_blocked:
                 aggregate_status = EvidenceStatus.BLOCKED
-            elif has_unavailable:
+            elif has_unavailable or has_accessible:
                 aggregate_status = EvidenceStatus.UNAVAILABLE
             else:
                 aggregate_status = EvidenceStatus.ERROR
@@ -560,10 +649,11 @@ class StoreExtractor:
     def _extract_store_name(
         self,
         soup: BeautifulSoup,
+        source_url: str = "",
     ) -> tuple[str | None, EvidenceMethod, float]:
         """Extract public store name using hierarchy: JSON-LD -> Meta -> Header/Logo -> Title."""
         # 1. JSON-LD Organization / WebSite
-        json_name = self._extract_json_ld_name(soup)
+        json_name = self._extract_json_ld_name(soup, source_url=source_url)
         if json_name:
             return json_name, EvidenceMethod.JSON_LD, 0.95
 
@@ -584,7 +674,7 @@ class StoreExtractor:
 
         return None, EvidenceMethod.DOM, self.confidence
 
-    def _extract_json_ld_name(self, soup: BeautifulSoup) -> str | None:
+    def _extract_json_ld_name(self, soup: BeautifulSoup, source_url: str = "") -> str | None:
         """Inspect JSON-LD scripts for Organization, Store, LocalBusiness, or WebSite name."""
         scripts = soup.find_all(
             "script",
@@ -596,7 +686,10 @@ class StoreExtractor:
                 continue
             try:
                 data = json.loads(content)
-            except (json.JSONDecodeError, TypeError, ValueError):
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                self.last_parse_errors.append(
+                    {"stage": "store_json_ld", "source_url": source_url, "error": str(exc)}
+                )
                 continue
 
             candidates = self._find_name_in_json(data)
@@ -834,12 +927,15 @@ class StoreExtractor:
                 )
 
             if field_name == "country_code" and unverified:
-                # Preserve unresolved explicit page conflicts (JSON-LD/META/DOM UNVERIFIED)
-                # and never let a URL-only FOUND country override any UNVERIFIED conflict.
-                explicit_uv = [u for u in unverified if u.method != EvidenceMethod.URL]
+                # Preserve unresolved explicit page conflicts (confidence >= 0.50: JSON-LD/META/DOM
+                # UNVERIFIED) and never let a URL-only FOUND country override an explicit conflict.
+                # Low-confidence weak clues (< 0.50, e.g. single-country currency hints) do NOT
+                # override a confirmed FOUND country from another page.
+                significant_uv = [u for u in unverified if u.confidence >= 0.50]
+                explicit_uv = [u for u in significant_uv if u.method != EvidenceMethod.URL]
                 has_explicit_found = any(c.method != EvidenceMethod.URL for c in found)
-                if explicit_uv or not has_explicit_found:
-                    conflict_uv = explicit_uv[0] if explicit_uv else unverified[0]
+                if explicit_uv or (significant_uv and not has_explicit_found):
+                    conflict_uv = explicit_uv[0] if explicit_uv else significant_uv[0]
                     return EvidenceRecord(
                         field=field_name,
                         value=None,
@@ -854,7 +950,7 @@ class StoreExtractor:
             return best
 
         if unverified:
-            best_uv = unverified[0]
+            best_uv = max(unverified, key=lambda u: u.confidence)
             return EvidenceRecord(
                 field=field_name,
                 value=None,
@@ -862,7 +958,7 @@ class StoreExtractor:
                 source_url=best_uv.source_url or fallback_url,
                 observed_at=effective_time,
                 method=best_uv.method,
-                confidence=0.50,
+                confidence=best_uv.confidence,
             )
 
         return EvidenceRecord(
@@ -938,6 +1034,12 @@ class StoreExtractor:
         if cctld_country and cctld_is_ambiguous:
             # Domain-hack ccTLD without corroboration -> UNVERIFIED
             return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.URL, 0.50
+
+        # 5. Structured single-country currency clue (weak clue ONLY -> UNVERIFIED, never FOUND).
+        # Language tags (<html lang>, og:locale) are NEVER used to infer operating country.
+        currency_clue_method = self._extract_weak_currency_country(soup)
+        if currency_clue_method is not None:
+            return None, EvidenceStatus.UNVERIFIED, currency_clue_method, 0.35
 
         return None, EvidenceStatus.NOT_OBSERVED, EvidenceMethod.DOM, self.confidence
 
@@ -1046,11 +1148,21 @@ class StoreExtractor:
 
     def _extract_dom_address_countries(self, soup: BeautifulSoup) -> set[str]:
         countries: set[str] = set()
-        containers = soup.find_all("address")
-        if not containers:
-            containers = soup.select(
+        # Inspect all explicit address, footer, and contact/location containers so an
+        # <address> tag lacking country text never masks country evidence in footer/contact.
+        seen_ids: set[int] = set()
+        containers: list[Any] = []
+        for el in (
+            *soup.find_all("address"),
+            *soup.select(
                 'footer, [class*="contact-info"], [class*="store-address"], [class*="company-address"]'
-            )
+            ),
+        ):
+            el_id = id(el)
+            if el_id not in seen_ids:
+                seen_ids.add(el_id)
+                containers.append(el)
+
         for el in containers:
             text = self._clean_whitespace(el.get_text(" ", strip=True))
             if not text:
@@ -1066,7 +1178,58 @@ class StoreExtractor:
                 )
                 if pattern.search(text):
                     countries.add(iso)
+
+            # Explicit uppercase postal country abbreviations (USA, UK, U.S.A., U.K., UAE)
+            # matched case-sensitively after address separators or explicit location phrases
+            # so lowercase words never match falsely.
+            for token, iso in DOM_EXPLICIT_UPPER_COUNTRY_CODES.items():
+                upper_pat = re.compile(
+                    rf"(?:,\s*|(?:based|located|headquartered|shipped|ships)\s+(?:in|from)\s+){re.escape(token)}(?=$|[\s,.;:])"
+                )
+                if upper_pat.search(text):
+                    countries.add(iso)
         return countries
+
+    def _extract_weak_currency_country(self, soup: BeautifulSoup) -> EvidenceMethod | None:
+        """Detect structured single-country currency metadata as a weak UNVERIFIED clue.
+
+        Returns the EvidenceMethod (META or JSON_LD) when an unambiguous single-country
+        currency (e.g., INR, JPY, GBP) is present in structured metadata, or None.
+        Never reads language tags or body prose; multi-country currencies (USD, EUR) return None.
+        """
+        # 1. Explicit HTML currency meta tags
+        for tag in soup.find_all("meta"):
+            itemprop = str(tag.get("itemprop") or "").strip().lower()
+            prop = str(tag.get("property") or "").strip().lower()
+            name = str(tag.get("name") or "").strip().lower()
+            if itemprop == "pricecurrency" or prop in ("og:price:currency", "product:price:currency") or name == "currency":
+                curr = str(tag.get("content") or "").strip().upper()
+                if curr in SINGLE_COUNTRY_CURRENCY_CLUES:
+                    return EvidenceMethod.META
+
+        # 2. JSON-LD Offer.priceCurrency
+        for s in soup.find_all("script", type=lambda t: t and "application/ld+json" in t.lower()):
+            content = s.string or s.get_text()
+            if not content or not content.strip():
+                continue
+            try:
+                data = json.loads(content)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+            if self._json_has_single_country_currency(data):
+                return EvidenceMethod.JSON_LD
+
+        return None
+
+    def _json_has_single_country_currency(self, data: Any) -> bool:
+        if isinstance(data, list):
+            return any(self._json_has_single_country_currency(item) for item in data)
+        if isinstance(data, dict):
+            curr = data.get("priceCurrency")
+            if isinstance(curr, str) and curr.strip().upper() in SINGLE_COUNTRY_CURRENCY_CLUES:
+                return True
+            return any(self._json_has_single_country_currency(v) for v in data.values())
+        return False
 
     def _extract_cctld_country(self, source_url: str) -> tuple[str | None, bool]:
         """Return (iso2_code_or_None, is_ambiguous_domain_hack_cctld)."""
@@ -1098,8 +1261,13 @@ class StoreExtractor:
     def _extract_category(
         self,
         soup: BeautifulSoup,
+        store_name: str | None = None,
+        about_text: str | None = None,
     ) -> tuple[str | None, EvidenceStatus, EvidenceMethod, float]:
-        """Extract store category strictly from structured metadata, never store name."""
+        """Extract store category from structured, visible category, and title/description evidence.
+
+        Never infers category from store_name alone. Weak or uncorroborated clues stay UNVERIFIED.
+        """
         # 1. JSON-LD Store/Organization @type subtypes and explicit store category/industry
         store_cats, product_cats = self._extract_json_ld_categories(soup)
         if len(store_cats) > 1:
@@ -1118,7 +1286,126 @@ class StoreExtractor:
         if len(product_cats) == 1:
             return next(iter(product_cats)), EvidenceStatus.FOUND, EvidenceMethod.JSON_LD, 0.80
 
-        return None, EvidenceStatus.NOT_OBSERVED, EvidenceMethod.DOM, self.confidence
+        # 4. Visible DOM category / breadcrumb evidence
+        dom_cats = self._extract_visible_dom_categories(soup)
+        if len(dom_cats) > 1:
+            return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.DOM, 0.50
+        if len(dom_cats) == 1:
+            return next(iter(dom_cats)), EvidenceStatus.FOUND, EvidenceMethod.DOM, 0.75
+
+        # 5. Title, meta description, and public about-text category evidence (never store_name)
+        return self._extract_title_description_category(
+            soup,
+            store_name=store_name,
+            about_text=about_text,
+        )
+
+    def _extract_visible_dom_categories(self, soup: BeautifulSoup) -> set[str]:
+        """Extract explicit visible store/breadcrumb category labels from DOM."""
+        categories: set[str] = set()
+
+        # Explicit DOM category markers
+        explicit_selectors = (
+            '[itemprop="category"]',
+            "[data-store-category]",
+            '[class*="store-category"]',
+            '[class*="merchant-category"]',
+        )
+        for sel in explicit_selectors:
+            for el in soup.select(sel):
+                raw = str(el.get("data-store-category") or el.get("content") or el.get_text(" ", strip=True) or "")
+                norm = self._normalize_category_text(raw)
+                if norm:
+                    categories.add(norm)
+
+        # Structured breadcrumb top-level non-generic segment (e.g. Home > Electronics > Audio)
+        bc_containers = soup.select(
+            '[itemtype*="BreadcrumbList"], nav[aria-label*="breadcrumb" i], .breadcrumb, .breadcrumbs'
+        )
+        for bc in bc_containers:
+            # Split breadcrumbs cleanly by list items / links / spans / separators
+            items = [self._clean_whitespace(el.get_text(" ", strip=True)) for el in bc.select("li, a, span")]
+            if not items:
+                raw_text = self._clean_whitespace(bc.get_text(" ", strip=True))
+                items = [seg.strip() for seg in re.split(r"\s*[>/|»›]\s*", raw_text) if seg.strip()]
+
+            for seg in items:
+                norm = self._normalize_category_text(seg)
+                if norm:
+                    categories.add(norm)
+                    break  # Top-level category in breadcrumb trail is sufficient
+
+        return categories
+
+    def _extract_title_description_category(
+        self,
+        soup: BeautifulSoup,
+        store_name: str | None = None,
+        about_text: str | None = None,
+    ) -> tuple[str | None, EvidenceStatus, EvidenceMethod, float]:
+        """Match category clues from title, meta description, and about_text.
+
+        Requires >= 2 independent sources to agree on a single canonical category for FOUND
+        (0.70). A single uncorroborated source or conflicting categories stay UNVERIFIED (0.45).
+        """
+        def strip_store_name(text: str) -> str:
+            cleaned = text
+            if store_name and len(store_name.strip()) >= 2:
+                cleaned = re.sub(re.escape(store_name.strip()), " ", cleaned, flags=re.I)
+            return self._clean_whitespace(cleaned)
+
+        def match_categories(text: str) -> set[str]:
+            found_cats: set[str] = set()
+            if not text:
+                return found_cats
+            for canonical_cat, keywords in CATEGORY_KEYWORD_TAXONOMY:
+                for kw in keywords:
+                    if re.search(rf"\b{re.escape(kw)}\b", text, flags=re.I):
+                        found_cats.add(canonical_cat)
+                        break
+            return found_cats
+
+        sources: list[tuple[EvidenceMethod, set[str]]] = []
+
+        # Title text (excluding store_name)
+        title_tag = soup.find("title")
+        if title_tag:
+            title_clean = strip_store_name(title_tag.get_text(" ", strip=True))
+            title_cats = match_categories(title_clean)
+            if title_cats:
+                sources.append((EvidenceMethod.DOM, title_cats))
+
+        # Meta description / og:description
+        desc_parts: list[str] = []
+        for meta in soup.find_all("meta"):
+            m_name = str(meta.get("name") or "").strip().lower()
+            m_prop = str(meta.get("property") or "").strip().lower()
+            if (m_name == "description" or m_prop == "og:description") and meta.get("content"):
+                desc_parts.append(str(meta["content"]))
+        if desc_parts:
+            desc_clean = strip_store_name(" ".join(desc_parts))
+            desc_cats = match_categories(desc_clean)
+            if desc_cats:
+                sources.append((EvidenceMethod.META, desc_cats))
+
+        # Visible About / hero description text
+        if about_text:
+            about_clean = strip_store_name(about_text)
+            about_cats = match_categories(about_clean)
+            if about_cats:
+                sources.append((EvidenceMethod.DOM, about_cats))
+
+        if not sources:
+            return None, EvidenceStatus.NOT_OBSERVED, EvidenceMethod.DOM, self.confidence
+
+        all_cats = {cat for _, cats in sources for cat in cats}
+        if len(all_cats) == 1 and len(sources) >= 2:
+            chosen_method = EvidenceMethod.META if any(m == EvidenceMethod.META for m, _ in sources) else EvidenceMethod.DOM
+            return next(iter(all_cats)), EvidenceStatus.FOUND, chosen_method, 0.70
+
+        # Weak uncorroborated clue (single source) or conflicting categories -> UNVERIFIED
+        first_method = sources[0][0]
+        return None, EvidenceStatus.UNVERIFIED, first_method, 0.45
 
     def _extract_json_ld_categories(self, soup: BeautifulSoup) -> tuple[set[str], set[str]]:
         store_cats: set[str] = set()
@@ -1222,13 +1509,14 @@ class StoreExtractor:
         self,
         source_url: str,
         observed_at: datetime,
+        status: EvidenceStatus = EvidenceStatus.NOT_OBSERVED,
     ) -> ExtractedStoreDetails:
         records: dict[str, EvidenceRecord] = {}
         for fld in SUPPORTED_STORE_FIELDS:
             records[fld] = EvidenceRecord(
                 field=fld,
                 value=None,
-                status=EvidenceStatus.NOT_OBSERVED,
+                status=status,
                 source_url=source_url,
                 observed_at=observed_at,
                 method=EvidenceMethod.DOM,

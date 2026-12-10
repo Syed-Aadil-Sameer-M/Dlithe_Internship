@@ -20,6 +20,7 @@ from scraper_detection.schemas.evidence import (
     EvidenceMethod,
     EvidenceRecord,
     EvidenceStatus,
+    parse_iso_timestamp,
 )
 
 # Canonical product fields supported by the D3 field specification
@@ -77,6 +78,7 @@ class JSONLDProductExtractor:
 
     def __init__(self, confidence: float = 1.0) -> None:
         self.confidence = confidence
+        self.last_parse_errors: list[dict[str, str]] = []
 
     def extract_from_html(
         self,
@@ -85,6 +87,7 @@ class JSONLDProductExtractor:
         observed_at: datetime | None = None,
     ) -> list[ExtractedProduct]:
         """Parse HTML, locate all application/ld+json scripts, and extract products."""
+        self.last_parse_errors = []
         if not html or not html.strip():
             return []
 
@@ -106,8 +109,11 @@ class JSONLDProductExtractor:
 
             try:
                 parsed_json = json.loads(content)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                # Malformed JSON-LD is ignored safely per Day 2 requirement 3
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                # Track parse error for coverage/Day 18 reporting without aborting DOM fallback
+                self.last_parse_errors.append(
+                    {"stage": "product_json_ld", "source_url": source_url, "error": str(exc)}
+                )
                 continue
 
             raw_entities = self._collect_entities(parsed_json)
@@ -184,14 +190,7 @@ class JSONLDProductExtractor:
         if fetch_ts is None and isinstance(record, dict):
             fetch_ts = record.get("fetch_timestamp")
 
-        observed_at: datetime | None = None
-        if isinstance(fetch_ts, str) and fetch_ts:
-            try:
-                observed_at = datetime.fromisoformat(fetch_ts.replace("Z", "+00:00"))
-            except ValueError:
-                observed_at = None
-        elif isinstance(fetch_ts, datetime):
-            observed_at = fetch_ts
+        observed_at: datetime | None = parse_iso_timestamp(fetch_ts)
 
         return self.extract_from_html(
             html=html,

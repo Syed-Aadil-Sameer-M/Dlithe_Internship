@@ -69,6 +69,7 @@ from scraper_detection.extraction.observation_extractor import (
     SUPPORTED_OBSERVATION_FIELDS,
     ExtractedObservations,
     ObservationExtractor,
+    ObservationScope,
     extract_observation_signals,
 )
 from scraper_detection.extraction.product_extractor import (
@@ -89,8 +90,19 @@ from scraper_detection.extraction.store_extractor import (
     StoreExtractor,
     extract_store_details,
 )
+from scraper_detection.db_adapter import (
+    D1DatabaseMapper,
+    D1DatabasePayload,
+    D1DetectedTechnologyRow,
+    D1SocialLinkRow,
+    D1StoreProfileRow,
+    D1StoreRow,
+    D3_TO_D1_FIELD_MAP,
+    map_extraction_result_to_db,
+)
 from scraper_detection.pipeline import (
     D3ExtractionPipeline,
+    ExtractionCoverage,
     StoreExtractionResult,
     extract_store_data,
 )
@@ -132,6 +144,7 @@ __all__ = [
     "SUPPORTED_OBSERVATION_FIELDS",
     "ExtractedObservations",
     "ObservationExtractor",
+    "ObservationScope",
     "extract_observation_signals",
     "SUPPORTED_STATISTICS_FIELDS",
     "ProductStatistics",
@@ -186,6 +199,15 @@ __all__ = [
     "deduplicate_observations",
     "build_normalized_technology_profile",
     "D3ExtractionPipeline",
+    "ExtractionCoverage",
     "StoreExtractionResult",
     "extract_store_data",
+    "D3_TO_D1_FIELD_MAP",
+    "D1StoreRow",
+    "D1StoreProfileRow",
+    "D1DetectedTechnologyRow",
+    "D1SocialLinkRow",
+    "D1DatabasePayload",
+    "D1DatabaseMapper",
+    "map_extraction_result_to_db",
 ]

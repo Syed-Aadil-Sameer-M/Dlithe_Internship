@@ -138,11 +138,13 @@ class ProductStatisticsExtractor:
         records: Sequence[Any] = (),
         manifest: Any = None,
         base_url: str = "",
+        parse_errors: Sequence[Any] | None = None,
     ) -> ProductStatistics:
         """Compute ProductStatistics and canonical EvidenceRecords without fabricating totals."""
         now = datetime.now(timezone.utc)
         record_list = list(records or [])
         product_list = list(products or [])
+        parse_error_list = list(parse_errors or [])
 
         # 1. Inspect access states and timestamps across CrawlRecords
         earliest_time: datetime | None = None
@@ -336,6 +338,63 @@ class ProductStatisticsExtractor:
             else:
                 count_status = EvidenceStatus.NOT_OBSERVED
                 count_conf = 1.0
+
+        # Day 18: Missing HTML capture or product structured-data parse failures with 0
+        # recovered products must not emit a false-negative NOT_OBSERVED.
+        product_parse_errors = [
+            e for e in parse_error_list
+            if isinstance(e, dict) and e.get("stage") in ("product_json_ld", "html_parse")
+        ]
+        all_accessible_missing_content = False
+        if record_list and has_accessible and not product_list:
+            all_accessible_missing_content = True
+            for rec in record_list:
+                acc = getattr(rec, "access_state", None) or (
+                    rec.get("access_state") if isinstance(rec, dict) else None
+                )
+                if map_access_state(acc) is None:
+                    r_html = getattr(rec, "rendered_html", "") or (
+                        rec.get("rendered_html", "") if isinstance(rec, dict) else ""
+                    )
+                    r_txt = getattr(rec, "visible_text", "") or (
+                        rec.get("visible_text", "") if isinstance(rec, dict) else ""
+                    )
+                    if (isinstance(r_html, str) and r_html.strip()) or (
+                        isinstance(r_txt, str) and r_txt.strip()
+                    ):
+                        all_accessible_missing_content = False
+                        break
+
+        if product_parse_errors and not product_list and count_status == EvidenceStatus.NOT_OBSERVED:
+            err_url = str(product_parse_errors[0].get("source_url") or "") or fallback_url
+            return ProductStatistics(
+                sample_size=0,
+                priced_sample_size=0,
+                price_min=None,
+                price_max=None,
+                price_currency=None,
+                extraction_method=None,
+                count_type="sampled",
+                authoritative_product_count=None,
+                records=self._build_inaccessible_records(
+                    EvidenceStatus.ERROR, err_url, effective_time
+                ),
+            )
+
+        if all_accessible_missing_content and count_status == EvidenceStatus.NOT_OBSERVED:
+            return ProductStatistics(
+                sample_size=0,
+                priced_sample_size=0,
+                price_min=None,
+                price_max=None,
+                price_currency=None,
+                extraction_method=None,
+                count_type="sampled",
+                authoritative_product_count=None,
+                records=self._build_inaccessible_records(
+                    EvidenceStatus.UNAVAILABLE, fallback_url, effective_time
+                ),
+            )
 
         # 5. Build canonical EvidenceRecords
         stats_source_url = price_urls[0] if price_urls else fallback_url
@@ -742,6 +801,7 @@ def extract_product_statistics(
     records: Sequence[Any] = (),
     manifest: Any = None,
     base_url: str = "",
+    parse_errors: Sequence[Any] | None = None,
 ) -> ProductStatistics:
     """Convenience helper to compute ProductStatistics from extracted products and crawl data."""
     return ProductStatisticsExtractor().extract_statistics(
@@ -749,4 +809,5 @@ def extract_product_statistics(
         records=records,
         manifest=manifest,
         base_url=base_url,
+        parse_errors=parse_errors,
     )

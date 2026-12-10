@@ -303,6 +303,17 @@ class ContactSocialExtractor:
         if not html and isinstance(record, dict):
             html = record.get("rendered_html", "")
 
+        visible_text = getattr(record, "visible_text", "")
+        if not visible_text and isinstance(record, dict):
+            visible_text = record.get("visible_text", "")
+
+        # Day 18: Missing HTML and missing visible text on an Accessible record must not
+        # become a false-negative NOT_OBSERVED; preserve UNAVAILABLE.
+        if (not isinstance(html, str) or not html.strip()) and (
+            not isinstance(visible_text, str) or not visible_text.strip()
+        ):
+            return self._build_status_result(EvidenceStatus.UNAVAILABLE, source_url, observed_at)
+
         return self.extract_from_html(
             html=html,
             source_url=source_url,
@@ -320,6 +331,7 @@ class ContactSocialExtractor:
         record_count = 0
         first_source_url = ""
         has_accessible = False
+        has_accessible_content = False
         has_blocked = False
         has_unavailable = False
         has_error = False
@@ -367,6 +379,16 @@ class ContactSocialExtractor:
             inaccessible_status = map_access_state(access_state)
             if inaccessible_status is None:
                 has_accessible = True
+                rec_html = getattr(rec, "rendered_html", "") or (
+                    rec.get("rendered_html", "") if isinstance(rec, dict) else ""
+                )
+                rec_vtext = getattr(rec, "visible_text", "") or (
+                    rec.get("visible_text", "") if isinstance(rec, dict) else ""
+                )
+                if (isinstance(rec_html, str) and rec_html.strip()) or (
+                    isinstance(rec_vtext, str) and rec_vtext.strip()
+                ):
+                    has_accessible_content = True
             elif inaccessible_status == EvidenceStatus.BLOCKED:
                 has_blocked = True
             elif inaccessible_status == EvidenceStatus.UNAVAILABLE:
@@ -400,12 +422,12 @@ class ContactSocialExtractor:
 
         effective_time = earliest_time if earliest_time is not None else now
 
-        # If no records were accessible, aggregate by priority:
-        # Blocked > Unavailable > Error
-        if record_count > 0 and not has_accessible:
+        # If no records had accessible parseable content, aggregate by priority:
+        # Blocked > Unavailable > Error (with empty accessible capture treated as Unavailable)
+        if record_count > 0 and (not has_accessible or not has_accessible_content):
             if has_blocked:
                 aggregate_status = EvidenceStatus.BLOCKED
-            elif has_unavailable:
+            elif has_unavailable or has_accessible:
                 aggregate_status = EvidenceStatus.UNAVAILABLE
             else:
                 aggregate_status = EvidenceStatus.ERROR
