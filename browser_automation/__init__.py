@@ -20,8 +20,9 @@ from browser_automation.guard import (
 from browser_automation.robots import RobotsPolicy
 from browser_automation.classifier import classify_access_state
 from browser_automation.discovery import discover_and_select_pages, classify_page_type
-from browser_automation.inspector import inspect_page_dom
+from browser_automation.inspector import inspect_page_dom, wait_for_dom_readiness
 from browser_automation.crawler import SafeCrawler
+from browser_automation.diagnostics import CrawlDiagnostics, PageTiming
 from browser_automation.exceptions import (
     BrowserAutomationError,
     PolicyViolationError,
@@ -54,7 +55,10 @@ __all__ = [
     "discover_and_select_pages",
     "classify_page_type",
     "inspect_page_dom",
+    "wait_for_dom_readiness",
     "SafeCrawler",
+    "CrawlDiagnostics",
+    "PageTiming",
     "BrowserAutomationError",
     "PolicyViolationError",
     "UrlGuardError",

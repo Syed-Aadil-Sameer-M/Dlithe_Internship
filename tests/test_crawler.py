@@ -16,6 +16,7 @@ from browser_automation.crawler import (
 from browser_automation.policy import CrawlPolicy, parse_retry_after
 from browser_automation.guard import BaseUrlGuard, UrlValidationResult, FailClosedUrlGuard
 from browser_automation.bundle import AccessState, CrawlBundle, PageType, TriState
+from browser_automation.diagnostics import CrawlDiagnostics
 
 
 class MockTestGuard(BaseUrlGuard):
@@ -39,6 +40,7 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         statuses,
         headers=None,
         bodies=None,
+        content_types=None,
         policy=None,
         url="https://example.com/retry-test",
     ):
@@ -47,7 +49,6 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             or CrawlPolicy(
                 respect_robots_txt=False,
                 polite_delay_seconds=0.0,
-                post_load_settle_seconds=0.0,
             ),
             url_guard=MockTestGuard(),
         )
@@ -72,7 +73,11 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await route.fulfill(
                     status=statuses[min(index, len(statuses) - 1)],
-                    content_type="text/html",
+                    content_type=(
+                        content_types[index]
+                        if content_types
+                        else "text/html"
+                    ),
                     headers=response_headers,
                     body=body,
                 )
@@ -162,6 +167,35 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests), 2)
         self.assertEqual(pacer.pause.call_args.args[1], 4.0)
 
+    async def test_http_status_classification_is_not_masked_by_content_type(self):
+        expected_states = {
+            401: AccessState.BLOCKED,
+            403: AccessState.BLOCKED,
+            404: AccessState.UNAVAILABLE,
+            429: AccessState.BLOCKED,
+            500: AccessState.UNAVAILABLE,
+            502: AccessState.UNAVAILABLE,
+            503: AccessState.UNAVAILABLE,
+            599: AccessState.UNAVAILABLE,
+        }
+        for status, expected_state in expected_states.items():
+            with self.subTest(status=status):
+                record, requests, _ = await self._crawl_status_sequence(
+                    [status],
+                    content_types=["application/json"],
+                    policy=CrawlPolicy(
+                        respect_robots_txt=False,
+                        polite_delay_seconds=0.0,
+                        post_load_settle_seconds=0.0,
+                        max_retries=0,
+                    ),
+                )
+
+                self.assertEqual(record.access_state, expected_state)
+                self.assertEqual(record.http_status, status)
+                self.assertIsNone(record.error_message)
+                self.assertEqual(len(requests), 1)
+
     async def test_retry_budget_and_transient_statuses(self):
         policy = CrawlPolicy(
             respect_robots_txt=False,
@@ -177,13 +211,22 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.http_status, 429)
         self.assertEqual(record.access_state, AccessState.BLOCKED)
 
-        for status in (408, 503):
+        for status in (408, 500, 502, 503, 504):
             with self.subTest(status=status):
                 record, requests, _ = await self._crawl_status_sequence(
                     [status, 200], policy=policy
                 )
                 self.assertEqual(len(requests), 2)
                 self.assertEqual(record.access_state, AccessState.ACCESSIBLE)
+
+        for status in (501, 505, 599):
+            with self.subTest(status=status):
+                record, requests, _ = await self._crawl_status_sequence(
+                    [status, 200], policy=policy
+                )
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(record.http_status, status)
+                self.assertEqual(record.access_state, AccessState.UNAVAILABLE)
 
     async def test_permanent_errors_and_challenge_are_not_retried(self):
         for status in (403, 404, 410):
@@ -199,6 +242,18 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(len(requests), 1)
+        challenge_record, _, _ = await self._crawl_status_sequence(
+            [503, 200],
+            bodies=[
+                "<html><body><div class='cf-turnstile'></div>"
+                "<p>Verify you are human</p></body></html>",
+                "<html><body>Store content</body></html>",
+            ],
+        )
+        self.assertEqual(challenge_record.access_state, AccessState.BLOCKED)
+        self.assertEqual(
+            challenge_record.observation_metadata.email_input, TriState.UNKNOWN
+        )
 
     async def test_retry_delay_larger_than_deadline_prevents_retry(self):
         crawler = SafeCrawler(
@@ -345,6 +400,76 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bundle.manifest.failed_urls), 1)
         self.assertIn("Safety violation", bundle.manifest.failed_urls[0]["error"])
 
+    async def test_malformed_base_url_is_recorded_without_starting_browser(self):
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(respect_robots_txt=False),
+            url_guard=MockTestGuard(),
+        )
+
+        bundle = await crawler.crawl_site("https://[::1")
+
+        self.assertEqual(bundle.records, [])
+        self.assertEqual(len(bundle.manifest.failed_urls), 1)
+        self.assertIn("Invalid IPv6 URL", bundle.manifest.failed_urls[0]["error"])
+        self.assertTrue(crawler.last_diagnostics.end_time_iso)
+        self.assertGreater(crawler.last_diagnostics.total_failed, 0)
+
+    async def test_closed_page_failure_is_returned_as_a_page_record(self):
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(
+                respect_robots_txt=False,
+                polite_delay_seconds=0.0,
+            ),
+            url_guard=MockTestGuard(),
+        )
+
+        async with crawler.factory:
+            await crawler.factory.create_context()
+            page = await crawler.factory.create_page()
+            await page.close()
+
+            record, links = await crawler._crawl_single_page(
+                page=page,
+                target_url="https://example.com/closed-page",
+                page_type=PageType.PRODUCT,
+                base_origin="https://example.com",
+                total_deadline=time.monotonic() + 5.0,
+            )
+
+        self.assertEqual(record.access_state, AccessState.ERROR)
+        self.assertIsNotNone(record.error_message)
+        self.assertEqual(links, [])
+        self.assertEqual(record.observation_metadata.email_input, TriState.UNKNOWN)
+
+    async def test_robots_failure_is_recorded_in_manifest_and_diagnostics(self):
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(
+                respect_robots_txt=True,
+                polite_delay_seconds=0.0,
+            ),
+            url_guard=MockTestGuard(),
+        )
+
+        async def fail_robots_fetch(base_url, total_deadline):
+            crawler.robots_policy.record_fetch_failure(
+                "https://example.com", "controlled robots timeout"
+            )
+
+        with patch.object(crawler, "fetch_robots_txt", side_effect=fail_robots_fetch):
+            bundle = await crawler.crawl_site("https://example.com")
+
+        self.assertEqual(bundle.records, [])
+        self.assertEqual(len(bundle.manifest.failed_urls), 1)
+        self.assertIn(
+            "controlled robots timeout", bundle.manifest.failed_urls[0]["error"]
+        )
+        diagnostics = crawler.last_diagnostics
+        self.assertEqual(diagnostics.total_failed, 1)
+        self.assertIn(
+            bundle.manifest.failed_urls[0]["error"], diagnostics.failure_reasons
+        )
+        self.assertTrue(diagnostics.end_time_iso)
+
     async def test_crawler_max_pages_one(self):
         """Regression test: verify crawler respects max_pages=1 (homepage only)."""
         policy = CrawlPolicy(
@@ -355,7 +480,26 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         guard = MockTestGuard()
         crawler = SafeCrawler(policy=policy, url_guard=guard)
 
-        bundle = await crawler.crawl_site("https://example.com")
+        create_page = crawler.factory.create_page
+
+        async def create_routed_page():
+            page = await create_page()
+
+            async def homepage(route):
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body=b"<html><body><main>Store homepage content.</main></body></html>",
+                )
+
+            await page.route("**/*", homepage)
+            return page
+
+        with patch.object(
+            crawler.factory, "create_page", side_effect=create_routed_page
+        ):
+            bundle = await crawler.crawl_site("https://example.com")
+
         self.assertLessEqual(len(bundle.records), 1)
 
     async def test_crawler_unsupported_content_type_rejected(self):
@@ -900,9 +1044,12 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             respect_robots_txt=False,
             max_total_duration_seconds=1.0,
             polite_delay_seconds=0.0,
+            post_load_settle_seconds=0.0,
+            max_scroll_attempts=0,
         )
         guard = MockTestGuard()
         crawler = SafeCrawler(policy=policy, url_guard=guard)
+        crawler.last_diagnostics = CrawlDiagnostics()
 
         async with crawler.factory:
             await crawler.factory.create_context()
@@ -912,7 +1059,7 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await route.fulfill(
                     status=200,
                     content_type="text/html",
-                    body=b"<html><body><h1>Fast HTML</h1></body></html>",
+                    body=b"<html><body><main>Fast HTML content</main></body></html>",
                 )
             await page.route("**/slow-dom", slow_page_handler)
 
@@ -929,13 +1076,18 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     target_url="https://example.com/slow-dom",
                     page_type=PageType.HOMEPAGE,
                     base_origin="https://example.com",
-                    total_deadline=start + 0.2,
+                    total_deadline=start + 0.5,
                 )
                 elapsed = time.monotonic() - start
 
                 self.assertLess(elapsed, 1.5)
                 self.assertEqual(record.access_state, AccessState.UNAVAILABLE)
                 self.assertIn("deadline", str(record.error_message).lower())
+                mock_inspect.assert_awaited_once()
+                self.assertGreater(
+                    crawler.last_diagnostics.page_timings[0].inspection_duration_ms,
+                    0.0,
+                )
 
     async def test_deadline_exhaustion_stops_crawling(self):
         """Regression test: verify crawl stops when total_deadline is exhausted."""
@@ -981,6 +1133,78 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(record.provisional_redirect_chain, ["https://example.com/step1", "https://example.com/step2"])
+
+    async def test_redirect_loop_is_stopped_at_configured_limit(self):
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(
+                respect_robots_txt=False,
+                polite_delay_seconds=0.0,
+                max_redirects=2,
+            ),
+            url_guard=MockTestGuard(),
+        )
+        followed_redirects = []
+
+        async with crawler.factory:
+            await crawler.factory.create_context()
+            page = await crawler.factory.create_page()
+
+            async def redirect_loop(route):
+                current_path = urlparse(route.request.url).path
+                followed_redirects.append(current_path)
+                next_path = "/loop-b" if current_path == "/loop-a" else "/loop-a"
+                await route.fulfill(
+                    status=302,
+                    headers={"location": f"https://example.com{next_path}"},
+                )
+
+            await page.route("**/loop-*", redirect_loop)
+            record, _ = await crawler._crawl_single_page(
+                page=page,
+                target_url="https://example.com/loop-a",
+                page_type=PageType.PRODUCT,
+                base_origin="https://example.com",
+                total_deadline=time.monotonic() + 5.0,
+            )
+
+        self.assertNotEqual(record.access_state, AccessState.ACCESSIBLE)
+        self.assertGreater(len(followed_redirects), 0)
+        self.assertLessEqual(len(followed_redirects), 2)
+        self.assertLessEqual(len(record.provisional_redirect_chain), 3)
+
+    async def test_navigation_failure_is_returned_as_unavailable(self):
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(
+                respect_robots_txt=False,
+                polite_delay_seconds=0.0,
+            ),
+            url_guard=MockTestGuard(),
+        )
+        crawler.last_diagnostics = CrawlDiagnostics()
+
+        async with crawler.factory:
+            await crawler.factory.create_context()
+            page = await crawler.factory.create_page()
+
+            async def abort_navigation(route):
+                await route.abort()
+
+            await page.route("**/navigation-failure", abort_navigation)
+            record, _ = await crawler._crawl_single_page(
+                page=page,
+                target_url="https://example.com/navigation-failure",
+                page_type=PageType.PRODUCT,
+                base_origin="https://example.com",
+                total_deadline=time.monotonic() + 5.0,
+            )
+
+        self.assertEqual(record.access_state, AccessState.UNAVAILABLE)
+        self.assertIsNotNone(record.error_message)
+        self.assertEqual(record.observation_metadata.email_input, TriState.UNKNOWN)
+        self.assertGreater(
+            crawler.last_diagnostics.page_timings[0].navigation_duration_ms,
+            0.0,
+        )
 
     async def test_robots_redirect_validation_and_failures(self):
         """Regression test: verify robots redirects to different paths, private IPs, cross-origins, and limits."""

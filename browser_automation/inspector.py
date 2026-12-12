@@ -46,6 +46,18 @@ async def _is_visible(element: Any) -> bool:
         return False
 
 
+async def wait_for_dom_readiness(page: Page, timeout_ms: int = 1000) -> bool:
+    """Bounded, safe wait for document readiness without relying on network idle or blocking."""
+    try:
+        await page.wait_for_function(
+            "document.readyState === 'complete' || document.readyState === 'interactive'",
+            timeout=timeout_ms,
+        )
+        return True
+    except Exception:
+        return False
+
+
 async def _inspect_dynamic_signals(page: Page) -> ObservationMetadata:
     # State containers
     has_email = False
@@ -254,6 +266,16 @@ async def inspect_page_dom(
             break
 
     final_observation = await _inspect_dynamic_signals(page)
+    window_complete = completed_rechecks == scroll_attempts
+    if not window_complete:
+        incomplete_updates = {
+            field: TriState.UNKNOWN
+            for field in OBSERVATION_FIELDS
+            if getattr(final_observation, field) == TriState.NOT_OBSERVED
+        }
+        if incomplete_updates:
+            final_observation = replace(final_observation, **incomplete_updates)
+
     return (
         replace(
             final_observation,
@@ -263,11 +285,11 @@ async def inspect_page_dom(
                     "scroll_attempts": performed_scrolls,
                     "rechecks_completed": completed_rechecks,
                     "recheck_delay_ms": 250,
-                    "window_complete": completed_rechecks == scroll_attempts,
+                    "window_complete": window_complete,
                     "signals": _scroll_observation_states(
                         initial_observation,
                         final_observation,
-                        completed_rechecks == scroll_attempts,
+                        window_complete,
                     ),
                 },
             },

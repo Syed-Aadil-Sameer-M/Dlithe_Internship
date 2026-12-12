@@ -71,6 +71,24 @@ class PageDiscoveryTests(unittest.TestCase):
         self.assertTrue(any("collection quota" in r for r in skipped_reasons))
         self.assertTrue(any("product quota" in r for r in skipped_reasons))
 
+    def test_malformed_discovered_url_does_not_abort_selection(self):
+        selected, discovered, skipped = discover_and_select_pages(
+            base_url="https://example.com",
+            extracted_links=["http://[::1", "/products/good"],
+        )
+
+        self.assertIn(
+            ("https://example.com/products/good", PageType.PRODUCT), selected
+        )
+        self.assertIn("https://example.com/", discovered)
+        self.assertTrue(
+            any(
+                item["url"] == "http://[::1"
+                and "malformed" in item["reason"].lower()
+                for item in skipped
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

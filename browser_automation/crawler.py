@@ -29,8 +29,9 @@ from browser_automation.exceptions import (
 )
 from browser_automation.factory import BrowserFactory
 from browser_automation.guard import BaseUrlGuard, FailClosedUrlGuard
-from browser_automation.inspector import inspect_page_dom
+from browser_automation.inspector import inspect_page_dom, wait_for_dom_readiness
 from browser_automation.logging import logger
+from browser_automation.diagnostics import CrawlDiagnostics, PageTiming
 from browser_automation.policy import (
     CrawlPolicy,
     get_origin,
@@ -47,6 +48,22 @@ ALLOWED_MEDIA_TYPES = {
 }
 
 RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+DIRECT_BLOCK_HTTP_STATUSES = {401, 403, 429}
+
+
+def _unknown_observation(
+    extra_signals: dict[str, Any] | None = None,
+) -> ObservationMetadata:
+    """Return an ObservationMetadata with all signals marked UNKNOWN."""
+    return ObservationMetadata(
+        newsletter_form=TriState.UNKNOWN,
+        email_input=TriState.UNKNOWN,
+        phone_input=TriState.UNKNOWN,
+        promotional_popup=TriState.UNKNOWN,
+        dialog_modal=TriState.UNKNOWN,
+        cookie_banner=TriState.UNKNOWN,
+        extra_signals=extra_signals or {},
+    )
 
 
 class _OriginPacer:
@@ -163,6 +180,7 @@ class SafeCrawler:
             fail_closed_on_error=self.policy.fail_closed_on_robots_error,
         )
         self._origin_pacer = _OriginPacer(self.policy.polite_delay_seconds)
+        self.last_diagnostics: CrawlDiagnostics | None = None
 
     def _retry_delay(self, retry_number: int, retry_after: str | None = None) -> float:
         server_delay = parse_retry_after(
@@ -294,16 +312,25 @@ class SafeCrawler:
         start_time = datetime.now(timezone.utc).isoformat()
         start_clock = time.monotonic()
         total_deadline = start_clock + self.policy.max_total_duration_seconds
-        base_origin = get_origin(base_url)
+        base_origin = ""
+
+        diagnostics = CrawlDiagnostics(
+            base_url=base_url,
+            start_time_iso=start_time,
+            start_monotonic=start_clock,
+        )
+        self.last_diagnostics = diagnostics
 
         records: list[CrawlRecord] = []
         skipped_urls: list[dict[str, str]] = []
         failed_urls: list[dict[str, str]] = []
-        all_discovered: list[str] = [normalize_url(base_url)]
+        all_discovered: list[str] = []
         selected_urls_manifest: list[str] = []
 
         try:
             # Wrap the entire crawl execution in asyncio.timeout
+            base_origin = get_origin(base_url)
+            all_discovered.append(normalize_url(base_url))
             async with asyncio.timeout(self.policy.max_total_duration_seconds):
                 async with self.factory:
                     await self.factory.create_context()
@@ -314,7 +341,9 @@ class SafeCrawler:
                         failed_urls.append({"url": base_url, "error": "Total crawl deadline expired before robots fetch"})
                         return self._build_bundle(base_url, start_time, records, all_discovered, selected_urls_manifest, skipped_urls, failed_urls)
 
+                    robots_start = time.monotonic()
                     await self.fetch_robots_txt(base_url, total_deadline)
+                    diagnostics.robots_fetch_duration_ms = max(0.0, (time.monotonic() - robots_start) * 1000)
 
                     # 2. Enforce initial policy on base_url
                     try:
@@ -348,19 +377,23 @@ class SafeCrawler:
                         failed_urls.append({"url": norm_base, "error": f"Access blocked: {homepage_record.access_reason}"})
                     elif homepage_record.access_state == AccessState.ERROR:
                         failed_urls.append({"url": norm_base, "error": homepage_record.error_message or homepage_record.access_reason})
-                    elif homepage_record.access_state == AccessState.UNAVAILABLE and homepage_record.error_message:
-                        failed_urls.append({"url": norm_base, "error": homepage_record.error_message})
+                    elif homepage_record.access_state == AccessState.UNAVAILABLE:
+                        failed_urls.append({"url": norm_base, "error": homepage_record.error_message or homepage_record.access_reason})
 
                     # Check if max_pages limit is reached (e.g. max_pages == 1)
                     if len(records) >= self.policy.max_pages:
                         return self._build_bundle(base_url, start_time, records, all_discovered, selected_urls_manifest, skipped_urls, failed_urls)
 
                     # 4. Discover and select pages from homepage links
+                    disc_start = time.monotonic()
                     selected_pages, all_discovered, skipped = discover_and_select_pages(
                         base_url=norm_base,
                         extracted_links=extracted_links,
                         max_pages=self.policy.max_pages,
                     )
+                    diagnostics.discovery_duration_ms = max(0.0, (time.monotonic() - disc_start) * 1000)
+                    for sk in skipped:
+                        diagnostics.record_skip(sk.get("reason", "unknown"))
                     skipped_urls.extend(skipped)
 
                     # 5. Crawl remaining selected pages with polite delays and hard deadline
@@ -371,18 +404,22 @@ class SafeCrawler:
                         # Hard deadline check
                         rem_budget = total_deadline - time.monotonic()
                         if rem_budget <= 0:
+                            reason = f"Total crawl deadline expired ({self.policy.max_total_duration_seconds}s limit reached)"
                             skipped_urls.append({
                                 "url": target_url,
-                                "reason": f"Total crawl deadline expired ({self.policy.max_total_duration_seconds}s limit reached)",
+                                "reason": reason,
                             })
+                            diagnostics.record_skip(reason)
                             continue
 
                         # Max page count check
                         if len(records) >= self.policy.max_pages:
+                            reason = f"Maximum page count reached ({self.policy.max_pages})"
                             skipped_urls.append({
                                 "url": target_url,
-                                "reason": f"Maximum page count reached ({self.policy.max_pages})",
+                                "reason": reason,
                             })
+                            diagnostics.record_skip(reason)
                             continue
 
                         # Validate against policy before navigating
@@ -395,6 +432,7 @@ class SafeCrawler:
                             )
                         except Exception as e:
                             skipped_urls.append({"url": target_url, "reason": str(e)})
+                            diagnostics.record_skip(str(e))
                             continue
 
                         selected_urls_manifest.append(norm_url)
@@ -412,8 +450,8 @@ class SafeCrawler:
                             failed_urls.append({"url": norm_url, "error": f"Access blocked: {page_record.access_reason}"})
                         elif page_record.access_state == AccessState.ERROR:
                             failed_urls.append({"url": norm_url, "error": page_record.error_message or page_record.access_reason})
-                        elif page_record.access_state == AccessState.UNAVAILABLE and page_record.error_message:
-                            failed_urls.append({"url": norm_url, "error": page_record.error_message})
+                        elif page_record.access_state == AccessState.UNAVAILABLE:
+                            failed_urls.append({"url": norm_url, "error": page_record.error_message or page_record.access_reason})
 
         except TimeoutError:
             logger.warning(f"Crawl of {base_url} aborted: Total crawl deadline of {self.policy.max_total_duration_seconds}s expired.")
@@ -421,6 +459,38 @@ class SafeCrawler:
         except Exception as e:
             logger.error(f"Unexpected error crawling {base_url}: {e}")
             failed_urls.append({"url": base_url, "error": str(e)})
+        finally:
+            blocked_count = sum(1 for r in records if r.access_state == AccessState.BLOCKED)
+            failed_count = sum(
+                1
+                for r in records
+                if r.access_state in (AccessState.ERROR, AccessState.UNAVAILABLE)
+            )
+            recorded_urls = {record.source_url for record in records}
+            unrepresented_failures = [
+                failure
+                for failure in failed_urls
+                if failure["url"] not in recorded_urls
+            ]
+            for failure in unrepresented_failures:
+                diagnostics.record_failure(failure["error"])
+            diagnostics.finalize(
+                discovered_count=len(set(all_discovered)),
+                selected_count=len(selected_urls_manifest),
+                visited_count=len(records),
+                blocked_count=blocked_count,
+                failed_count=failed_count + len(unrepresented_failures),
+            )
+        logger.info(
+            "Crawl completed for %s in %.2fs: %d visited (%d blocked, %d failed), %d skipped, %d retries",
+            base_url,
+            diagnostics.total_duration_seconds,
+            diagnostics.total_visited,
+            diagnostics.total_blocked,
+            diagnostics.total_failed,
+            diagnostics.total_skipped,
+            diagnostics.total_retries,
+        )
 
         return self._build_bundle(base_url, start_time, records, all_discovered, selected_urls_manifest, skipped_urls, failed_urls)
 
@@ -462,13 +532,21 @@ class SafeCrawler:
     ) -> tuple[CrawlRecord, list[str]]:
         """Navigate to a single page with request interception, strict content-type and size validation."""
         fetch_time = datetime.now(timezone.utc).isoformat()
+        page_start_mono = time.monotonic()
+        nav_duration_ms = 0.0
+        nav_start_mono: float | None = None
+        inspection_duration_ms = 0.0
+        settle_elapsed_ms = 0
+        retry_number = 0
         http_status: int | None = None
         content_type: str | None = None
         html: str = ""
         visible_text: str = ""
         script_urls: list[str] = []
         extracted_links: list[str] = []
-        observation = ObservationMetadata()
+        observation = _unknown_observation()
+        final_url = target_url
+        nav_completed = False
         redirect_chain: list[str] = [target_url]
         response_headers: dict[str, str] = {}
         error_msg: str | None = None
@@ -486,6 +564,7 @@ class SafeCrawler:
                 fetch_timestamp=fetch_time,
                 access_reason=error_msg,
                 error_message=error_msg,
+                observation_metadata=_unknown_observation({"deadline_timeout": True}),
             )
             return record, []
 
@@ -496,8 +575,6 @@ class SafeCrawler:
             if req.is_navigation_request() and req.redirected_from is not None:
                 if req.url not in redirect_chain:
                     redirect_chain.append(req.url)
-
-        page.on("request", on_request)
 
         # Request interception handler: inspects EVERY outbound request
         async def handle_navigation_route(route: Any) -> None:
@@ -542,12 +619,13 @@ class SafeCrawler:
 
             await route.fallback()
 
-        await page.route("**/*", handle_navigation_route)
-
         try:
+            page.on("request", on_request)
+            await page.route("**/*", handle_navigation_route)
             retry_number = 0
             response = None
             origin = get_origin(target_url)
+            nav_start_mono = time.monotonic()
             while True:
                 remaining = total_deadline - time.monotonic()
                 if remaining <= 0:
@@ -610,7 +688,10 @@ class SafeCrawler:
                     retry_delay,
                 )
 
+            nav_duration_ms = max(0.0, (time.monotonic() - nav_start_mono) * 1000)
+
             final_url = page.url
+            nav_completed = True
 
             if response:
                 http_status = response.status
@@ -620,27 +701,28 @@ class SafeCrawler:
 
                 # Strict Media-Type validation
                 is_valid_type, parsed_type = parse_and_validate_media_type(content_type)
-                if not is_valid_type:
+                if not is_valid_type and (http_status is None or http_status < 400):
                     raise UnsupportedContentTypeError(
                         f"Unsupported content-type '{content_type}' (media type: '{parsed_type}'). "
                         "Only 'text/html' and 'application/xhtml+xml' page responses permitted."
                     )
 
-            readiness_started = time.monotonic()
-            settle_budget = total_deadline - readiness_started
-            if settle_budget <= 0:
-                raise TimeoutError("Total crawl deadline expired before rendered-page settling")
-            settle_seconds = min(self.policy.post_load_settle_seconds, settle_budget)
-            if settle_seconds:
-                await asyncio.sleep(settle_seconds)
-            if total_deadline - time.monotonic() <= 0:
-                raise TimeoutError("Total crawl deadline expired during rendered-page settling")
-            settle_elapsed_ms = round((time.monotonic() - readiness_started) * 1000)
-            logger.debug(
-                "Rendered-page readiness for %s: DOMContentLoaded plus %d ms settling wait",
-                target_url,
-                settle_elapsed_ms,
-            )
+            if http_status not in DIRECT_BLOCK_HTTP_STATUSES:
+                readiness_started = time.monotonic()
+                settle_budget = total_deadline - readiness_started
+                if settle_budget <= 0:
+                    raise TimeoutError("Total crawl deadline expired before rendered-page settling")
+                settle_seconds = min(self.policy.post_load_settle_seconds, settle_budget)
+                if settle_seconds:
+                    await asyncio.sleep(settle_seconds)
+                if total_deadline - time.monotonic() <= 0:
+                    raise TimeoutError("Total crawl deadline expired during rendered-page settling")
+                settle_elapsed_ms = round((time.monotonic() - readiness_started) * 1000)
+                logger.debug(
+                    "Rendered-page readiness for %s: DOMContentLoaded plus %d ms settling wait",
+                    target_url,
+                    settle_elapsed_ms,
+                )
 
             # Grab content
             html = await page.content()
@@ -652,38 +734,6 @@ class SafeCrawler:
                 )
             visible_text = await page.inner_text("body")
 
-            # Check remaining budget before DOM inspection
-            inspection_rem = total_deadline - time.monotonic()
-            if inspection_rem <= 0:
-                raise TimeoutError("Total crawl deadline expired before DOM inspection")
-
-            # Extract outgoing links
-            link_elements = await page.query_selector_all("a[href]")
-            for link in link_elements:
-                try:
-                    href = await link.get_attribute("href")
-                    if href:
-                        extracted_links.append(href)
-                except Exception:
-                    pass
-
-            # Dynamic DOM inspection wrapped with remaining time check
-            async with asyncio.timeout(inspection_rem):
-                observation, script_urls = await inspect_page_dom(
-                    page=page,
-                    max_scroll_attempts=self.policy.max_scroll_attempts,
-                )
-            observation = replace(
-                observation,
-                extra_signals={
-                    **observation.extra_signals,
-                    "page_readiness": {
-                        "strategy": "domcontentloaded_bounded_settle",
-                        "settle_wait_ms": settle_elapsed_ms,
-                    },
-                },
-            )
-
             access_state, access_reason = classify_access_state(
                 http_status=http_status,
                 rendered_html=html,
@@ -691,20 +741,59 @@ class SafeCrawler:
                 final_url=final_url,
             )
 
+            if access_state == AccessState.ACCESSIBLE:
+                # Check remaining budget before DOM inspection
+                inspection_rem = total_deadline - time.monotonic()
+                if inspection_rem <= 0:
+                    raise TimeoutError("Total crawl deadline expired before DOM inspection")
+
+                # Extract outgoing links
+                link_elements = await page.query_selector_all("a[href]")
+                for link in link_elements:
+                    try:
+                        href = await link.get_attribute("href")
+                        if href:
+                            extracted_links.append(href)
+                    except Exception:
+                        pass
+
+                # Dynamic DOM inspection wrapped with remaining time check
+                insp_start_mono = time.monotonic()
+                try:
+                    async with asyncio.timeout(inspection_rem):
+                        observation, script_urls = await inspect_page_dom(
+                            page=page,
+                            max_scroll_attempts=self.policy.max_scroll_attempts,
+                        )
+                finally:
+                    inspection_duration_ms = max(
+                        0.0, (time.monotonic() - insp_start_mono) * 1000
+                    )
+                observation = replace(
+                    observation,
+                    extra_signals={
+                        **observation.extra_signals,
+                        "page_readiness": {
+                            "strategy": "domcontentloaded_bounded_settle",
+                            "settle_wait_ms": settle_elapsed_ms,
+                        },
+                    },
+                )
+            else:
+                # Never convert blocked, unavailable, or error pages into NOT_OBSERVED
+                observation = _unknown_observation(
+                    {
+                        "inspection_skipped": True,
+                        "access_state": access_state.value,
+                    }
+                )
+
         except TimeoutError:
             error_msg = "Total crawl deadline expired during page operation or inspection"
             logger.warning(f"{error_msg} for {target_url}")
             access_state = AccessState.UNAVAILABLE
             access_reason = error_msg
-            observation = ObservationMetadata(
-                newsletter_form=TriState.UNKNOWN,
-                email_input=TriState.UNKNOWN,
-                phone_input=TriState.UNKNOWN,
-                promotional_popup=TriState.UNKNOWN,
-                dialog_modal=TriState.UNKNOWN,
-                cookie_banner=TriState.UNKNOWN,
-                extra_signals={"deadline_timeout": True},
-            )
+            observation = _unknown_observation({"deadline_timeout": True})
         except Exception as e:
             error_msg = str(e)
             logger.warning(f"Error crawling {target_url}: {e}")
@@ -719,20 +808,16 @@ class SafeCrawler:
                     http_status=http_status,
                     rendered_html=html,
                     visible_text=visible_text,
-                    final_url=target_url,
+                    final_url=final_url,
                     error=e,
                 )
             # If inspection failed due to error, metadata is marked unknown
-            observation = ObservationMetadata(
-                newsletter_form=TriState.UNKNOWN,
-                email_input=TriState.UNKNOWN,
-                phone_input=TriState.UNKNOWN,
-                promotional_popup=TriState.UNKNOWN,
-                dialog_modal=TriState.UNKNOWN,
-                cookie_banner=TriState.UNKNOWN,
-                extra_signals={"crawl_error": str(e)},
-            )
+            observation = _unknown_observation({"crawl_error": str(e)})
         finally:
+            if nav_start_mono is not None and not nav_completed:
+                nav_duration_ms = max(
+                    0.0, (time.monotonic() - nav_start_mono) * 1000
+                )
             try:
                 page.remove_listener("request", on_request)
             except Exception:
@@ -741,9 +826,24 @@ class SafeCrawler:
                 await page.unroute("**/*", handle_navigation_route)
             except Exception:
                 pass
+            if (
+                not nav_completed
+                and hasattr(page, "is_closed")
+                and not page.is_closed()
+                and total_deadline - time.monotonic() > 0.05
+            ):
+                try:
+                    reset_timeout_ms = int(min(2.0, total_deadline - time.monotonic()) * 1000)
+                    await page.goto(
+                        "about:blank",
+                        wait_until="domcontentloaded",
+                        timeout=max(100, reset_timeout_ms),
+                    )
+                except Exception:
+                    pass
 
         record = CrawlRecord(
-            canonical_url=normalize_url(page.url if page and hasattr(page, "url") and page.url else target_url),
+            canonical_url=normalize_url(final_url),
             source_url=target_url,
             page_type=page_type,
             http_status=http_status,
@@ -759,5 +859,23 @@ class SafeCrawler:
             provisional_redirect_chain=redirect_chain,
             provisional_response_headers=response_headers,
         )
+
+        total_page_duration_ms = max(0.0, (time.monotonic() - page_start_mono) * 1000)
+        if self.last_diagnostics is not None:
+            self.last_diagnostics.record_page_timing(
+                PageTiming(
+                    url=target_url,
+                    page_type=page_type.value,
+                    navigation_duration_ms=nav_duration_ms,
+                    settle_duration_ms=float(settle_elapsed_ms),
+                    inspection_duration_ms=inspection_duration_ms,
+                    total_duration_ms=total_page_duration_ms,
+                    retries_count=retry_number,
+                    http_status=http_status,
+                    access_state=access_state.value,
+                    access_reason=access_reason,
+                    error_message=error_msg,
+                )
+            )
 
         return record, extracted_links

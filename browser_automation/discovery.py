@@ -107,14 +107,23 @@ def discover_and_select_pages(
         if not raw_link or raw_link.startswith("#") or raw_link.startswith("javascript:") or raw_link.startswith("mailto:") or raw_link.startswith("tel:"):
             continue
 
-        resolved = urljoin(base_url, raw_link)
-        link_origin = get_origin(resolved)
+        try:
+            resolved = urljoin(base_url, raw_link)
+            link_origin = get_origin(resolved)
+            norm = normalize_url(resolved)
+        except (UnicodeError, ValueError) as exc:
+            skipped.append(
+                {
+                    "url": raw_link,
+                    "reason": f"Malformed URL skipped during discovery: {exc}",
+                }
+            )
+            continue
 
         if link_origin != base_origin:
             skipped.append({"url": resolved, "reason": "Cross-origin link disallowed by same-site policy"})
             continue
 
-        norm = normalize_url(resolved)
         discovered_all.add(norm)
 
         if norm == homepage_norm:

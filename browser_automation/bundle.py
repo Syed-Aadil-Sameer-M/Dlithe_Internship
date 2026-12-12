@@ -204,13 +204,13 @@ class CrawlBundle:
                     return TriState.NOT_OBSERVED
                 return TriState.UNKNOWN
 
-            # Fallback for old boolean keys if present
-            nl = obs_data.get("newsletter_form", obs_data.get("has_newsletter_form", TriState.NOT_OBSERVED))
-            em = obs_data.get("email_input", obs_data.get("has_email_input", TriState.NOT_OBSERVED))
-            ph = obs_data.get("phone_input", obs_data.get("has_phone_input", TriState.NOT_OBSERVED))
-            pop = obs_data.get("promotional_popup", obs_data.get("has_promotional_popup", TriState.NOT_OBSERVED))
-            dia = obs_data.get("dialog_modal", obs_data.get("has_dialog_modal", TriState.NOT_OBSERVED))
-            ck = obs_data.get("cookie_banner", obs_data.get("has_cookie_banner", TriState.NOT_OBSERVED))
+            # Fallback for old boolean keys if present; missing keys default to UNKNOWN
+            nl = obs_data.get("newsletter_form", obs_data.get("has_newsletter_form", TriState.UNKNOWN))
+            em = obs_data.get("email_input", obs_data.get("has_email_input", TriState.UNKNOWN))
+            ph = obs_data.get("phone_input", obs_data.get("has_phone_input", TriState.UNKNOWN))
+            pop = obs_data.get("promotional_popup", obs_data.get("has_promotional_popup", TriState.UNKNOWN))
+            dia = obs_data.get("dialog_modal", obs_data.get("has_dialog_modal", TriState.UNKNOWN))
+            ck = obs_data.get("cookie_banner", obs_data.get("has_cookie_banner", TriState.UNKNOWN))
 
             obs = ObservationMetadata(
                 newsletter_form=parse_tristate(nl),
