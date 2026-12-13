@@ -1,6 +1,7 @@
 /* App shell, compact layout grid and responsive rules */
 .app-shell {
   display: flex;
+  width: 100%;
   min-height: 100vh;
   overflow-x: clip;
 }
@@ -10,10 +11,12 @@
   flex: 1;
   flex-direction: column;
   min-width: 0;
+  width: 100%;
 }
 
 .app-shell__content {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-2);
   width: 100%;
   max-width: var(--content-max);

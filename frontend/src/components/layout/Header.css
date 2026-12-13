@@ -11,11 +11,11 @@
 .header__inner {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
   max-width: var(--content-max);
   min-height: var(--header-height);
   margin: 0 auto;
-  padding: 0 var(--space-2);
+  padding: 6px var(--space-2);
 }
 
 .header__titles {
@@ -36,21 +36,35 @@
 }
 
 .header__title {
-  font-size: var(--text-md);
+  font-size: var(--text-sm);
   font-weight: 700;
   color: var(--color-text);
   line-height: var(--line-height-tight);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .header__actions {
   display: flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: 6px;
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 @media (min-width: 640px) {
   .header__inner {
+    gap: var(--space-2);
     padding: 0 var(--space-3);
+  }
+
+  .header__title {
+    font-size: var(--text-md);
+  }
+
+  .header__actions {
+    gap: var(--space-1);
   }
 
   .header .header__menu {
