@@ -24,6 +24,13 @@ from app.analysis.narrative_input import (
     build_narrative_input,
 )
 from app.analysis.prompts.narrative import NarrativePrompt, build_prompt
+from app.analysis.scoring import (
+    CriterionResult,
+    ScoreResult,
+    ScoringConfig,
+    load_scoring_config,
+    score_evidence,
+)
 from app.analysis.evidence_validator import (
     ValidationIssue,
     ValidationResult,
@@ -33,6 +40,11 @@ from app.analysis.evidence_validator import (
 )
 
 __all__ = [
+    "CriterionResult",
+    "ScoreResult",
+    "ScoringConfig",
+    "load_scoring_config",
+    "score_evidence",
     "NarrativeFact",
     "NarrativeInput",
     "NarrativeLimitation",
