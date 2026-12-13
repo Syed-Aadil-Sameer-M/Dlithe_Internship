@@ -300,3 +300,14 @@ def test_blocked_marketing_flag_becomes_a_limitation_not_a_finding():
     assert {(i.field, i.statuses) for i in data.limitations} == {
         ("has_sms_optin", ("blocked",)), ("has_email_popup", ("not_observed",)),
     }
+
+
+def test_prompt_says_detection_is_not_proof_of_active_usage():
+    system = build_system_prompt()
+    assert "was only DETECTED on a public page" in system
+    assert 'Never say the store "uses", "runs" or "relies on" it' in system
+    assert "an email signup was observed" in system and 'not "a popup"' in system
+
+
+def test_prompt_version_was_bumped_for_the_new_rule():
+    assert PROMPT_VERSION == "narrative-v0.2"

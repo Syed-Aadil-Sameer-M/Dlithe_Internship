@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from app.analysis.narrative_input import NarrativeInput
 
-PROMPT_VERSION = "narrative-v0.1"
+PROMPT_VERSION = "narrative-v0.2"
 
 # PROPOSAL: D5 must confirm the maximum text length the UI can show.
 NOTE_MAX_SENTENCES = 3
@@ -38,7 +38,8 @@ Follow these rules exactly:
 5. You may mention the score only as given. Never change, recalculate or question it.
 6. Write plain text only: at most {NOTE_MAX_SENTENCES} sentences and {NOTE_MAX_CHARS} characters. No markdown, lists, links, code, HTML or emojis.
 7. After each statement, cite the ref of the fact or limitation that supports it in square brackets, for example [F2] or [L1].
-8. If there are no facts to base a note on, reply with exactly {NO_NOTE} and nothing else."""
+8. A technology listed under detected_technologies was only DETECTED on a public page (for example a script or a form). Say "was detected" or "an integration was detected". Never say the store "uses", "runs" or "relies on" it, that campaigns are active, or that it works. The fields has_email_popup, has_sms_optin and has_discount_offer mean a signup or offer was observed on the pages scanned, not necessarily a popup: say "an email signup was observed", not "a popup".
+9. If there are no facts to base a note on, reply with exactly {NO_NOTE} and nothing else."""
 
 
 @dataclass(frozen=True)
