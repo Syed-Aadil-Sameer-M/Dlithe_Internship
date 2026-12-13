@@ -32,6 +32,21 @@ def test_openapi_contains_versioned_endpoint() -> None:
     assert response.status_code == 200
     assert "/api/v1/version" in response.json()["paths"]
     assert "422" in response.json()["paths"]["/api/v1/version"]["get"]["responses"]
+    assert "/api/v1/research" in response.json()["paths"]
+    assert "/api/v1/jobs/{job_id}" in response.json()["paths"]
+
+
+def test_research_routes_report_unconfigured_pipeline() -> None:
+    submitted = client.post(
+        "/api/v1/research",
+        json={"store_url": "https://example.com"},
+    )
+    status = client.get("/api/v1/jobs/job-001")
+
+    assert submitted.status_code == 503
+    assert submitted.json()["code"] == "http_503"
+    assert status.status_code == 503
+    assert status.json()["code"] == "http_503"
 
 
 def test_error_handlers_map_validation_http_and_timeout_errors() -> None:

@@ -4,8 +4,18 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.models.api import ErrorResponse
+from app.repositories.supabase_repository import RepositoryError
+from app.services.url_guard import URLGuardError
 
 API_ERROR_RESPONSES = {
+    404: {
+        "model": ErrorResponse,
+        "description": "The requested resource was not found.",
+    },
+    400: {
+        "model": ErrorResponse,
+        "description": "The requested operation is invalid.",
+    },
     422: {
         "model": ErrorResponse,
         "description": "Request validation failed.",
@@ -31,6 +41,14 @@ API_ERROR_RESPONSES = {
                 }
             }
         },
+    },
+    503: {
+        "model": ErrorResponse,
+        "description": "A required service is temporarily unavailable.",
+    },
+    500: {
+        "model": ErrorResponse,
+        "description": "The request could not be completed.",
     },
 }
 
@@ -65,3 +83,25 @@ def register_error_handlers(app: FastAPI) -> None:
             message="The request timed out. Retry later.",
         )
         return JSONResponse(status_code=504, content=body.model_dump(mode="json"))
+
+    @app.exception_handler(URLGuardError)
+    async def url_guard_error(request: Request, error: URLGuardError) -> JSONResponse:
+        body = ErrorResponse(
+            code=error.code,
+            message=error.message,
+            stage="validate",
+        )
+        status_code = 422 if error.status == "blocked" else 503
+        return JSONResponse(
+            status_code=status_code,
+            content=body.model_dump(mode="json"),
+        )
+
+    @app.exception_handler(RepositoryError)
+    async def repository_error(request: Request, error: RepositoryError) -> JSONResponse:
+        body = ErrorResponse(code=error.code, message=error.message)
+        status_code = 503 if error.status == "unavailable" else 500
+        return JSONResponse(
+            status_code=status_code,
+            content=body.model_dump(mode="json"),
+        )

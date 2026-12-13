@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -6,6 +7,8 @@ import httpx
 from app.models.api import (
     EvidenceRecord,
     FitScoreSummary,
+    JobStatus,
+    ResearchRequest,
     SocialLinkSummary,
     StoreProfile,
     TechnologySummary,
@@ -22,6 +25,7 @@ class FakeSupabaseClient:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
         self.failures: dict[str, list[Exception]] = {}
+        self.job_row: object = None
 
     def table(self, name: str) -> "FakeQuery":
         return FakeQuery(self, name)
@@ -36,6 +40,7 @@ class FakeQuery:
         self.conflict: str | None = None
         self.filters: list[tuple[str, object]] = []
         self.returns_single_row = False
+        self.maybe_single_row = False
 
     def upsert(self, payload: object, on_conflict: str | None = None) -> "FakeQuery":
         self.operation = "upsert"
@@ -55,6 +60,10 @@ class FakeQuery:
         self.returns_single_row = True
         return self
 
+    def maybe_single(self) -> "FakeQuery":
+        self.maybe_single_row = True
+        return self
+
     def eq(self, column: str, value: object) -> "FakeQuery":
         self.filters.append((column, value))
         return self
@@ -71,6 +80,8 @@ class FakeQuery:
         pending_failures = self.client.failures.get(self.table_name, [])
         if pending_failures:
             raise pending_failures.pop(0)
+        if self.maybe_single_row:
+            return FakeResponse(self.client.job_row)
         if self.returns_single_row and self.table_name == "stores":
             return FakeResponse({"id": 31})
         if self.returns_single_row and self.table_name == "crawl_runs":
@@ -116,10 +127,101 @@ def make_profile() -> StoreProfile:
             breakdown={"technology_coverage": 0.7},
             formula_version="v1.0",
         ),
+        marketing_gap_note="Validated public-page facts are available. [F1]",
     )
 
 
 class SupabaseRepositoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_create_job_persists_pending_run_before_worker_starts(self) -> None:
+        client = FakeSupabaseClient()
+        repository = SupabaseRepository(client)
+        now = datetime.now(timezone.utc)
+        status = JobStatus(
+            job_id="job-pending",
+            status="queued",
+            stage="validate",
+            created_at=now,
+            updated_at=now,
+        )
+
+        await repository.create_job(
+            status,
+            ResearchRequest(store_url="https://example.com"),
+            "example.com",
+        )
+
+        run_call = next(
+            call
+            for call in client.calls
+            if call["table"] == "crawl_runs" and call["operation"] == "upsert"
+        )
+        self.assertEqual(run_call["payload"]["job_id"], "job-pending")
+        self.assertEqual(run_call["payload"]["status"], "pending")
+        self.assertEqual(run_call["payload"]["stage"], "validate")
+
+    async def test_get_job_status_maps_running_crawl_and_unknown_job(self) -> None:
+        client = FakeSupabaseClient()
+        repository = SupabaseRepository(client)
+        client.job_row = {
+            "job_id": "job-running",
+            "status": "running",
+            "stage": "crawl",
+            "progress": None,
+            "started_at": "2026-12-08T01:00:00Z",
+            "updated_at": "2026-12-08T01:01:00Z",
+            "schema_version": "v1.0",
+        }
+
+        running = await repository.get_job_status("job-running")
+        client.job_row = None
+        missing = await repository.get_job_status("missing")
+
+        self.assertEqual(running.status, "crawling")
+        self.assertEqual(running.stage, "crawl")
+        self.assertIsNone(running.progress)
+        self.assertIsNone(missing)
+
+    async def test_get_successful_job_rehydrates_profile_from_related_rows(self) -> None:
+        client = FakeSupabaseClient()
+        repository = SupabaseRepository(client)
+        client.job_row = {
+            "job_id": "job-success",
+            "status": "success",
+            "stage": "complete",
+            "progress": 100,
+            "started_at": "2026-12-08T01:00:00Z",
+            "updated_at": "2026-12-08T01:01:00Z",
+            "schema_version": "v1.0",
+            "stores": {
+                "id": 31,
+                "domain": "example.com",
+                "input_url": "https://example.com",
+                "platform": "unknown",
+                "platform_confidence": "low",
+            },
+            "store_profiles": {
+                "has_email_popup": "not_observed",
+                "has_sms_optin": "not_observed",
+                "has_discount_offer": "not_observed",
+                "marketing_gap_note": "Evidence could not be confirmed. [L1]",
+                "source_pages": [],
+            },
+            "field_evidence": [],
+            "detected_technologies": [],
+            "social_links": [],
+            "fit_scores": None,
+        }
+
+        result = await repository.get_job_status("job-success")
+
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(result.result.store_id, 31)
+        self.assertEqual(result.result.domain, "example.com")
+        self.assertEqual(
+            result.result.marketing_gap_note,
+            "Evidence could not be confirmed. [L1]",
+        )
+
     async def test_persists_profile_evidence_and_related_rows(self) -> None:
         client = FakeSupabaseClient()
         repository = SupabaseRepository(client)
@@ -151,6 +253,13 @@ class SupabaseRepositoryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(cache_call["payload"]["cache_key"], "example.com")
         self.assertEqual(cache_call["payload"]["schema_version"], "v1.0")
+        profile_call = next(
+            item for item in client.calls if item["table"] == "store_profiles"
+        )
+        self.assertEqual(
+            profile_call["payload"]["marketing_gap_note"],
+            "Validated public-page facts are available. [F1]",
+        )
 
     async def test_retries_transient_error_with_a_bounded_attempt_count(self) -> None:
         client = FakeSupabaseClient()

@@ -9,7 +9,9 @@ description = "FastAPI backend for the Store Research Tool"
 requires-python = ">=3.15"
 dependencies = [
     "fastapi>=0.163.1",
+    "beautifulsoup4>=4.12,<5",
     "httpx>=0.27,<1",
+    "playwright>=1.65.2,<2",
     "pydantic>=2.14.3",
     "supabase>=2.32,<3",
     "uvicorn>=0.23",
@@ -18,9 +20,13 @@ dependencies = [
 [project.optional-dependencies]
 test = ["httpx>=0.27", "pytest>=8.0"]
 
+[tool.setuptools]
+package-dir = { "browser_automation" = "../browser_automation", "scraper_detection" = "../scraper_detection" }
+
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["app*"]
+where = [".", ".."]
+include = ["app*", "browser_automation*", "scraper_detection*"]
+namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

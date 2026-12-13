@@ -52,6 +52,10 @@ class FixtureSupabaseQuery:
         self.single_row = True
         return self
 
+    def maybe_single(self) -> "FixtureSupabaseQuery":
+        self.single_row = True
+        return self
+
     def eq(self, column: str, value: object) -> "FixtureSupabaseQuery":
         return self
 

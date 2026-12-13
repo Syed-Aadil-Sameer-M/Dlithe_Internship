@@ -22,12 +22,21 @@ CREATE TABLE IF NOT EXISTS crawl_runs (
     job_id TEXT NOT NULL UNIQUE,
     store_id BIGINT NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'running', 'success', 'partial', 'blocked', 'failed')),
+        CHECK (status IN (
+            'pending', 'running', 'success', 'partial', 'blocked', 'unavailable', 'failed'
+        )),
     schema_version TEXT NOT NULL DEFAULT 'v1.0',
     pages_visited INTEGER NOT NULL DEFAULT 0 CHECK (pages_visited >= 0),
     started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at TIMESTAMPTZ,
     duration_seconds INTEGER CHECK (duration_seconds IS NULL OR duration_seconds >= 0),
+    stage TEXT CHECK (stage IS NULL OR stage IN (
+        'validate', 'crawl', 'extract', 'validate_evidence',
+        'score_and_narrative', 'persist', 'complete'
+    )),
+    progress SMALLINT CHECK (progress IS NULL OR progress BETWEEN 0 AND 100),
+    error_code TEXT,
     error_message TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_crawl_store ON crawl_runs(store_id);
@@ -68,6 +77,8 @@ CREATE TABLE IF NOT EXISTS store_profiles (
     contact_email TEXT,
     contact_name TEXT,
     contact_phone TEXT,
+    marketing_gap_note TEXT
+        CHECK (marketing_gap_note IS NULL OR length(marketing_gap_note) <= 400),
     source_pages JSONB NOT NULL DEFAULT '[]'::jsonb
         CHECK (jsonb_typeof(source_pages) = 'array'),
     CHECK (price_min IS NULL OR price_max IS NULL OR price_min <= price_max)
