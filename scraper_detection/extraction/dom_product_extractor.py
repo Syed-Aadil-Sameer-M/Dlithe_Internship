@@ -13,10 +13,15 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Sequence
-from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag
 
+from scraper_detection._html_utils import (
+    extract_text_excluding_tags,
+    get_record_field,
+    get_record_url,
+    sanitize_http_url,
+)
 from scraper_detection.extraction.product_extractor import (
     ExtractedProduct,
     SUPPORTED_PRODUCT_FIELDS,
@@ -284,6 +289,8 @@ class DOMProductExtractor:
         source_url: str = "",
         observed_at: datetime | None = None,
         page_type: str | None = None,
+        *,
+        _soup: BeautifulSoup | None = None,
     ) -> list[ExtractedProduct]:
         """Extract product cards from rendered HTML string."""
         if not html or not html.strip():
@@ -292,7 +299,7 @@ class DOMProductExtractor:
         if observed_at is None:
             observed_at = datetime.now(timezone.utc)
 
-        soup = BeautifulSoup(html, "html.parser")
+        soup = _soup if _soup is not None else BeautifulSoup(html, "html.parser")
 
         # 1. Inspect page-level currency clues (meta tags or data attributes)
         page_currency = self._extract_page_currency(soup)
@@ -360,6 +367,8 @@ class DOMProductExtractor:
         self,
         record: Any,
         allowed_page_types: Sequence[str | Enum] | None = None,
+        *,
+        _soup: BeautifulSoup | None = None,
     ) -> list[ExtractedProduct]:
         """Extract products from a D2 CrawlRecord object, dict, or compatible duck-type.
 
@@ -369,11 +378,7 @@ class DOMProductExtractor:
         if record is None:
             return []
 
-        # 1. Check access_state
-        access_state = getattr(record, "access_state", None)
-        if access_state is None and isinstance(record, dict):
-            access_state = record.get("access_state")
-
+        access_state = get_record_field(record, "access_state")
         access_state_str = (
             access_state.value
             if isinstance(access_state, Enum)
@@ -384,11 +389,7 @@ class DOMProductExtractor:
         if access_state_str.strip().lower() != "accessible":
             return []
 
-        # 2. Check page_type routing
-        page_type = getattr(record, "page_type", None)
-        if page_type is None and isinstance(record, dict):
-            page_type = record.get("page_type")
-
+        page_type = get_record_field(record, "page_type")
         page_type_str = (
             page_type.value if isinstance(page_type, Enum) else str(page_type or "")
         )
@@ -401,30 +402,16 @@ class DOMProductExtractor:
             if page_type_str.lower() not in allowed_set:
                 return []
 
-        # 3. Extract source URL and HTML
-        source_url = (
-            getattr(record, "source_url", "")
-            or getattr(record, "canonical_url", "")
-        )
-        if not source_url and isinstance(record, dict):
-            source_url = record.get("source_url") or record.get("canonical_url", "")
-
-        html = getattr(record, "rendered_html", "")
-        if not html and isinstance(record, dict):
-            html = record.get("rendered_html", "")
-
-        # 4. Extract timestamp if present
-        fetch_ts = getattr(record, "fetch_timestamp", None)
-        if fetch_ts is None and isinstance(record, dict):
-            fetch_ts = record.get("fetch_timestamp")
-
-        observed_at: datetime | None = parse_iso_timestamp(fetch_ts)
+        source_url = get_record_url(record)
+        html = get_record_field(record, "rendered_html", "") or ""
+        observed_at: datetime | None = parse_iso_timestamp(get_record_field(record, "fetch_timestamp"))
 
         return self.extract_from_html(
             html=html,
             source_url=source_url,
             observed_at=observed_at,
             page_type=page_type_str,
+            _soup=_soup,
         )
 
     def _extract_page_currency(self, soup: BeautifulSoup) -> str | None:
@@ -457,34 +444,27 @@ class DOMProductExtractor:
         """Find candidate product card tags, deduplicating nested parents."""
         candidates: list[Tag] = []
 
-        # 1. Match against known card selectors
-        for sel in PRODUCT_CARD_SELECTORS:
-            try:
-                matches = soup.select(sel)
-                candidates.extend(matches)
-            except Exception:
-                continue
-
-        # 2. Generic fallback: repeated items/cards containing a link AND a price
-        if not candidates:
-            generic_selectors = (
-                ".card",
-                ".item",
-                ".grid-item",
-                ".col-item",
-                "li",
-                "article",
-            )
-            for sel in generic_selectors:
+        # 1. Match against known card selectors in a single combined CSS pass
+        try:
+            candidates.extend(soup.select(", ".join(PRODUCT_CARD_SELECTORS)))
+        except Exception:
+            for sel in PRODUCT_CARD_SELECTORS:
                 try:
-                    elements = soup.select(sel)
-                    for el in elements:
-                        if self._is_potential_card(el):
-                            candidates.append(el)
+                    candidates.extend(soup.select(sel))
                 except Exception:
                     continue
 
-        # 3. Deduplicate and remove nested containers (keep outermost cards)
+        # 2. Generic fallback: repeated items/cards containing a link AND a price
+        if not candidates:
+            generic_sel = ".card, .item, .grid-item, .col-item, li, article"
+            try:
+                for el in soup.select(generic_sel):
+                    if self._is_potential_card(el):
+                        candidates.append(el)
+            except Exception:
+                pass
+
+        # 3. Deduplicate and remove nested containers (keep outermost cards) in O(N * depth)
         seen_tags: set[int] = set()
         unique_candidates: list[Tag] = []
         for c in candidates:
@@ -495,11 +475,7 @@ class DOMProductExtractor:
 
         outermost_cards: list[Tag] = []
         for card in unique_candidates:
-            # If any other candidate is an ancestor of card, skip it
-            is_nested = any(
-                other is not card and other in card.parents
-                for other in unique_candidates
-            )
+            is_nested = any(id(parent) in seen_tags for parent in card.parents)
             if not is_nested and self._card_has_product_evidence(card):
                 outermost_cards.append(card)
 
@@ -522,17 +498,15 @@ class DOMProductExtractor:
         return has_link or has_title or has_price
 
     def _clean_title_element_text(self, el: Tag) -> str:
-        """Extract title text from element, stripping any embedded price child tags or trailing price."""
+        """Extract title text from element, skipping embedded price child tags or trailing price."""
         price_children = el.select(", ".join(PRICE_SELECTORS))
         if price_children:
-            temp_soup = BeautifulSoup(str(el), "html.parser")
-            root_tag = temp_soup.find()
-            if root_tag and isinstance(root_tag, Tag):
-                for p_child in root_tag.select(", ".join(PRICE_SELECTORS)):
-                    p_child.decompose()
-                raw_text = root_tag.get_text()
-            else:
-                raw_text = el.get_text()
+            price_ids = frozenset(id(p_child) for p_child in price_children)
+            raw_text = extract_text_excluding_tags(
+                el,
+                exclude_tags=frozenset(),
+                exclude_element_ids=price_ids,
+            )
         else:
             raw_text = el.get_text()
 
@@ -604,7 +578,7 @@ class DOMProductExtractor:
 
         for a in card.find_all("a", href=True):
             href = a["href"].strip()
-            if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            if not self._resolve_url(href, source_url):
                 continue
             lower_href = href.lower()
             if any(p in lower_href for p in ("/product/", "/products/", "/item/", "/items/", "/p/")):
@@ -620,13 +594,8 @@ class DOMProductExtractor:
         return None
 
     def _resolve_url(self, href: str, source_url: str) -> str | None:
-        """Normalize URL and resolve against source_url if relative."""
-        cleaned = href.strip()
-        if not cleaned or cleaned.startswith(("#", "javascript:")):
-            return None
-        if source_url:
-            return urljoin(source_url, cleaned)
-        return cleaned
+        """Normalize URL and resolve safely against source_url if relative."""
+        return sanitize_http_url(href, source_url)
 
     def _extract_card_price_text(self, card: Tag) -> str | None:
         """Find the main visible price text inside card, avoiding was/strikethrough elements."""

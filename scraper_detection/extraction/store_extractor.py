@@ -7,7 +7,6 @@ Strictly adheres to the EvidenceRecord contract and never invents or hallucinate
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -17,6 +16,12 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup, Tag
 
+from scraper_detection._html_utils import (
+    extract_text_excluding_tags,
+    get_record_field,
+    get_record_url,
+    parse_json_ld_blocks,
+)
 from scraper_detection.schemas.evidence import (
     EvidenceMethod,
     EvidenceRecord,
@@ -97,7 +102,6 @@ COUNTRY_NAME_TO_ISO2: dict[str, str] = {
     "INDONESIA": "ID",
     "MALAYSIA": "MY",
     "PHILIPPINES": "PH",
-    "SOUTH KOREA": "KR",
     "TURKEY": "TR",
     "GREECE": "GR",
     "CZECHIA": "CZ",
@@ -288,6 +292,40 @@ DOM_EXPLICIT_UPPER_COUNTRY_CODES: dict[str, str] = {
     "UAE": "AE",
 }
 
+_EXCLUDED_ABOUT_TAGS: frozenset[str] = frozenset(
+    {"script", "style", "form", "nav", "input", "button", "select"}
+)
+
+_DOM_COUNTRY_NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (
+        re.compile(
+            rf"(?:,\s*|based\s+in\s+|located\s+in\s+|headquartered\s+in\s+|shipped\s+from\s+|ships\s+from\s+)\b{re.escape(country_name)}\b",
+            re.I,
+        ),
+        iso,
+    )
+    for country_name, iso in COUNTRY_NAME_TO_ISO2.items()
+    if len(country_name) > 3 and "." not in country_name
+)
+
+_DOM_UPPER_COUNTRY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (
+        re.compile(
+            rf"(?:,\s*|(?:based|located|headquartered|shipped|ships)\s+(?:in|from)\s+){re.escape(token)}(?=$|[\s,.;:])"
+        ),
+        iso,
+    )
+    for token, iso in DOM_EXPLICIT_UPPER_COUNTRY_CODES.items()
+)
+
+_CATEGORY_KEYWORD_PATTERNS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = tuple(
+    (
+        canonical_cat,
+        tuple(re.compile(rf"\b{re.escape(kw)}\b", re.I) for kw in keywords),
+    )
+    for canonical_cat, keywords in CATEGORY_KEYWORD_TAXONOMY
+)
+
 
 @dataclass
 class ExtractedStoreDetails:
@@ -331,6 +369,8 @@ class StoreExtractor:
         source_url: str = "",
         observed_at: datetime | None = None,
         page_type: str | None = None,
+        *,
+        _soup: BeautifulSoup | None = None,
     ) -> ExtractedStoreDetails:
         """Extract store name and public About/Contact text from HTML string."""
         self.last_parse_errors = []
@@ -340,22 +380,30 @@ class StoreExtractor:
         if not html or not html.strip():
             return self._build_empty_result(source_url, observed_at)
 
-        soup = BeautifulSoup(html, "html.parser")
+        soup = _soup if _soup is not None else BeautifulSoup(html, "html.parser")
+        json_ld_blocks = parse_json_ld_blocks(
+            soup,
+            stage="store_json_ld",
+            source_url=source_url,
+            parse_errors_out=self.last_parse_errors,
+        )
 
         # 1. Extract Store Name
-        store_name, name_method, name_conf = self._extract_store_name(soup, source_url=source_url)
+        store_name, name_method, name_conf = self._extract_store_name(
+            soup, source_url=source_url, json_ld_blocks=json_ld_blocks
+        )
 
         # 2. Extract Public About / Contact Text
         about_text, about_method, about_conf = self._extract_about_text(soup, page_type=page_type)
 
         # 3. Extract Store Country (ISO 3166-1 alpha-2 when unambiguous)
         country_val, country_status, country_method, country_conf = self._extract_country(
-            soup, source_url=source_url
+            soup, source_url=source_url, json_ld_blocks=json_ld_blocks
         )
 
         # 4. Extract Store Category (from structured metadata / visible category / corroborated clues)
         cat_val, cat_status, cat_method, cat_conf = self._extract_category(
-            soup, store_name=store_name, about_text=about_text
+            soup, store_name=store_name, about_text=about_text, json_ld_blocks=json_ld_blocks
         )
 
         records: dict[str, EvidenceRecord] = {}
@@ -428,36 +476,20 @@ class StoreExtractor:
 
         return ExtractedStoreDetails(records=records)
 
-    def extract_from_crawl_record(self, record: Any) -> ExtractedStoreDetails:
+    def extract_from_crawl_record(
+        self,
+        record: Any,
+        *,
+        _soup: BeautifulSoup | None = None,
+    ) -> ExtractedStoreDetails:
         """Extract store details from a D2 CrawlRecord object, dict, or duck-type."""
         self.last_parse_errors = []
         if record is None:
             return self._build_empty_result("", datetime.now(timezone.utc))
 
-        access_state = getattr(record, "access_state", None)
-        if access_state is None and isinstance(record, dict):
-            access_state = record.get("access_state")
-
-        access_state_str = (
-            access_state.value
-            if isinstance(access_state, Enum)
-            else str(access_state or "Accessible")
-        )
-
-        source_url = (
-            getattr(record, "source_url", "")
-            or getattr(record, "canonical_url", "")
-        )
-        if not source_url and isinstance(record, dict):
-            source_url = record.get("source_url") or record.get("canonical_url", "")
-
-        fetch_ts = getattr(record, "fetch_timestamp", None)
-        if fetch_ts is None and isinstance(record, dict):
-            fetch_ts = record.get("fetch_timestamp")
-
-        observed_at = parse_iso_timestamp(fetch_ts)
-        if observed_at is None:
-            observed_at = datetime.now(timezone.utc)
+        access_state = get_record_field(record, "access_state")
+        source_url = get_record_url(record)
+        observed_at = parse_iso_timestamp(get_record_field(record, "fetch_timestamp")) or datetime.now(timezone.utc)
 
         # Inaccessible / non-accessible records preserve their access status
         inaccessible_status = map_access_state(access_state)
@@ -475,13 +507,8 @@ class StoreExtractor:
                 )
             return ExtractedStoreDetails(records=records)
 
-        html = getattr(record, "rendered_html", "")
-        if not html and isinstance(record, dict):
-            html = record.get("rendered_html", "")
-
-        visible_text = getattr(record, "visible_text", "")
-        if not visible_text and isinstance(record, dict):
-            visible_text = record.get("visible_text", "")
+        html = get_record_field(record, "rendered_html", "") or ""
+        visible_text = get_record_field(record, "visible_text", "") or ""
 
         # Day 18: Missing HTML and missing visible text on an Accessible record must not
         # become a false-negative NOT_OBSERVED; mark fields UNAVAILABLE.
@@ -492,9 +519,7 @@ class StoreExtractor:
                 source_url, observed_at, status=EvidenceStatus.UNAVAILABLE
             )
 
-        page_type = getattr(record, "page_type", None)
-        if page_type is None and isinstance(record, dict):
-            page_type = record.get("page_type")
+        page_type = get_record_field(record, "page_type")
         page_type_str = (
             page_type.value if isinstance(page_type, Enum) else str(page_type or "")
         )
@@ -504,11 +529,14 @@ class StoreExtractor:
             source_url=source_url,
             observed_at=observed_at,
             page_type=page_type_str,
+            _soup=_soup,
         )
 
     def extract_from_crawl_records(
         self,
         records: Iterable[Any],
+        *,
+        _soups: dict[int, BeautifulSoup] | None = None,
     ) -> ExtractedStoreDetails:
         """Aggregate store details across multiple crawled pages (e.g. CrawlBundle)."""
         combined_records: dict[str, EvidenceRecord] = {}
@@ -579,7 +607,8 @@ class StoreExtractor:
             if not first_source_url and src:
                 first_source_url = src
 
-            extracted = self.extract_from_crawl_record(rec)
+            rec_soup = _soups.get(id(rec)) if _soups is not None else None
+            extracted = self.extract_from_crawl_record(rec, _soup=rec_soup)
             accumulated_parse_errors.extend(self.last_parse_errors)
             # Update store.name if not found yet or higher confidence
             if extracted.is_found("store.name"):
@@ -650,10 +679,13 @@ class StoreExtractor:
         self,
         soup: BeautifulSoup,
         source_url: str = "",
+        json_ld_blocks: Sequence[Any] | None = None,
     ) -> tuple[str | None, EvidenceMethod, float]:
         """Extract public store name using hierarchy: JSON-LD -> Meta -> Header/Logo -> Title."""
         # 1. JSON-LD Organization / WebSite
-        json_name = self._extract_json_ld_name(soup, source_url=source_url)
+        json_name = self._extract_json_ld_name(
+            soup, source_url=source_url, json_ld_blocks=json_ld_blocks
+        )
         if json_name:
             return json_name, EvidenceMethod.JSON_LD, 0.95
 
@@ -674,24 +706,24 @@ class StoreExtractor:
 
         return None, EvidenceMethod.DOM, self.confidence
 
-    def _extract_json_ld_name(self, soup: BeautifulSoup, source_url: str = "") -> str | None:
+    def _extract_json_ld_name(
+        self,
+        soup: BeautifulSoup,
+        source_url: str = "",
+        json_ld_blocks: Sequence[Any] | None = None,
+    ) -> str | None:
         """Inspect JSON-LD scripts for Organization, Store, LocalBusiness, or WebSite name."""
-        scripts = soup.find_all(
-            "script",
-            type=lambda t: t and "application/ld+json" in t.lower(),
+        blocks = (
+            json_ld_blocks
+            if json_ld_blocks is not None
+            else parse_json_ld_blocks(
+                soup,
+                stage="store_json_ld",
+                source_url=source_url,
+                parse_errors_out=self.last_parse_errors,
+            )
         )
-        for s in scripts:
-            content = s.string or s.get_text()
-            if not content or not content.strip():
-                continue
-            try:
-                data = json.loads(content)
-            except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                self.last_parse_errors.append(
-                    {"stage": "store_json_ld", "source_url": source_url, "error": str(exc)}
-                )
-                continue
-
+        for data in blocks:
             candidates = self._find_name_in_json(data)
             if candidates:
                 return candidates[0]
@@ -866,17 +898,8 @@ class StoreExtractor:
         return None, EvidenceMethod.DOM, self.confidence
 
     def _extract_clean_element_text(self, el: Tag) -> str:
-        """Isolate readable text, decomposing scripts, forms, and headers/footers."""
-        temp_soup = BeautifulSoup(str(el), "html.parser")
-        root = temp_soup.find()
-        if not root or not isinstance(root, Tag):
-            return ""
-
-        # Decompose non-content or interactive visitor elements
-        for unwanted in root.find_all(["script", "style", "form", "nav", "input", "button", "select"]):
-            unwanted.decompose()
-
-        raw = root.get_text(separator=" ")
+        """Isolate readable text without mutating DOM, skipping scripts, forms, and nav."""
+        raw = extract_text_excluding_tags(el, exclude_tags=_EXCLUDED_ABOUT_TAGS)
         cleaned = self._clean_whitespace(raw)
         # Cap text length to prevent excessively large blobs
         if len(cleaned) > 1000:
@@ -975,6 +998,7 @@ class StoreExtractor:
         self,
         soup: BeautifulSoup,
         source_url: str = "",
+        json_ld_blocks: Sequence[Any] | None = None,
     ) -> tuple[str | None, EvidenceStatus, EvidenceMethod, float]:
         """Extract unambiguous ISO 3166-1 alpha-2 country code from verifiable evidence.
 
@@ -989,7 +1013,9 @@ class StoreExtractor:
         unverified_method = EvidenceMethod.DOM
 
         # 1. JSON-LD merchant/store PostalAddress.addressCountry
-        json_countries, json_ambiguous = self._extract_json_ld_countries(soup)
+        json_countries, json_ambiguous = self._extract_json_ld_countries(
+            soup, json_ld_blocks=json_ld_blocks
+        )
         if len(json_countries) > 1 or (json_ambiguous and not json_countries):
             return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.JSON_LD, 0.50
         if len(json_countries) == 1:
@@ -1037,27 +1063,23 @@ class StoreExtractor:
 
         # 5. Structured single-country currency clue (weak clue ONLY -> UNVERIFIED, never FOUND).
         # Language tags (<html lang>, og:locale) are NEVER used to infer operating country.
-        currency_clue_method = self._extract_weak_currency_country(soup)
+        currency_clue_method = self._extract_weak_currency_country(
+            soup, json_ld_blocks=json_ld_blocks
+        )
         if currency_clue_method is not None:
             return None, EvidenceStatus.UNVERIFIED, currency_clue_method, 0.35
 
         return None, EvidenceStatus.NOT_OBSERVED, EvidenceMethod.DOM, self.confidence
 
-    def _extract_json_ld_countries(self, soup: BeautifulSoup) -> tuple[set[str], bool]:
+    def _extract_json_ld_countries(
+        self,
+        soup: BeautifulSoup,
+        json_ld_blocks: Sequence[Any] | None = None,
+    ) -> tuple[set[str], bool]:
         countries: set[str] = set()
         ambiguous = False
-        scripts = soup.find_all(
-            "script",
-            type=lambda t: t and "application/ld+json" in t.lower(),
-        )
-        for s in scripts:
-            content = s.string or s.get_text()
-            if not content or not content.strip():
-                continue
-            try:
-                data = json.loads(content)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                continue
+        blocks = json_ld_blocks if json_ld_blocks is not None else parse_json_ld_blocks(soup)
+        for data in blocks:
             found_raw = self._collect_address_countries(data)
             for raw in found_raw:
                 iso = self._normalize_country_to_iso2(raw)
@@ -1167,30 +1189,23 @@ class StoreExtractor:
             text = self._clean_whitespace(el.get_text(" ", strip=True))
             if not text:
                 continue
-            for country_name, iso in COUNTRY_NAME_TO_ISO2.items():
-                # Skip short 2-3 letter abbreviations in free DOM text to avoid "IN" / "US" pronoun matches
-                if len(country_name) <= 3 or "." in country_name:
-                    continue
-                # Require address separator or explicit location phrase before country name
-                pattern = re.compile(
-                    rf"(?:,\s*|based\s+in\s+|located\s+in\s+|headquartered\s+in\s+|shipped\s+from\s+|ships\s+from\s+)\b{re.escape(country_name)}\b",
-                    re.I,
-                )
+            for pattern, iso in _DOM_COUNTRY_NAME_PATTERNS:
                 if pattern.search(text):
                     countries.add(iso)
 
             # Explicit uppercase postal country abbreviations (USA, UK, U.S.A., U.K., UAE)
             # matched case-sensitively after address separators or explicit location phrases
             # so lowercase words never match falsely.
-            for token, iso in DOM_EXPLICIT_UPPER_COUNTRY_CODES.items():
-                upper_pat = re.compile(
-                    rf"(?:,\s*|(?:based|located|headquartered|shipped|ships)\s+(?:in|from)\s+){re.escape(token)}(?=$|[\s,.;:])"
-                )
+            for upper_pat, iso in _DOM_UPPER_COUNTRY_PATTERNS:
                 if upper_pat.search(text):
                     countries.add(iso)
         return countries
 
-    def _extract_weak_currency_country(self, soup: BeautifulSoup) -> EvidenceMethod | None:
+    def _extract_weak_currency_country(
+        self,
+        soup: BeautifulSoup,
+        json_ld_blocks: Sequence[Any] | None = None,
+    ) -> EvidenceMethod | None:
         """Detect structured single-country currency metadata as a weak UNVERIFIED clue.
 
         Returns the EvidenceMethod (META or JSON_LD) when an unambiguous single-country
@@ -1208,14 +1223,8 @@ class StoreExtractor:
                     return EvidenceMethod.META
 
         # 2. JSON-LD Offer.priceCurrency
-        for s in soup.find_all("script", type=lambda t: t and "application/ld+json" in t.lower()):
-            content = s.string or s.get_text()
-            if not content or not content.strip():
-                continue
-            try:
-                data = json.loads(content)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                continue
+        blocks = json_ld_blocks if json_ld_blocks is not None else parse_json_ld_blocks(soup)
+        for data in blocks:
             if self._json_has_single_country_currency(data):
                 return EvidenceMethod.JSON_LD
 
@@ -1263,13 +1272,16 @@ class StoreExtractor:
         soup: BeautifulSoup,
         store_name: str | None = None,
         about_text: str | None = None,
+        json_ld_blocks: Sequence[Any] | None = None,
     ) -> tuple[str | None, EvidenceStatus, EvidenceMethod, float]:
         """Extract store category from structured, visible category, and title/description evidence.
 
         Never infers category from store_name alone. Weak or uncorroborated clues stay UNVERIFIED.
         """
         # 1. JSON-LD Store/Organization @type subtypes and explicit store category/industry
-        store_cats, product_cats = self._extract_json_ld_categories(soup)
+        store_cats, product_cats = self._extract_json_ld_categories(
+            soup, json_ld_blocks=json_ld_blocks
+        )
         if len(store_cats) > 1:
             return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.JSON_LD, 0.50
         if len(store_cats) == 1:
@@ -1358,9 +1370,9 @@ class StoreExtractor:
             found_cats: set[str] = set()
             if not text:
                 return found_cats
-            for canonical_cat, keywords in CATEGORY_KEYWORD_TAXONOMY:
-                for kw in keywords:
-                    if re.search(rf"\b{re.escape(kw)}\b", text, flags=re.I):
+            for canonical_cat, kw_patterns in _CATEGORY_KEYWORD_PATTERNS:
+                for kw_pat in kw_patterns:
+                    if kw_pat.search(text):
                         found_cats.add(canonical_cat)
                         break
             return found_cats
@@ -1407,21 +1419,15 @@ class StoreExtractor:
         first_method = sources[0][0]
         return None, EvidenceStatus.UNVERIFIED, first_method, 0.45
 
-    def _extract_json_ld_categories(self, soup: BeautifulSoup) -> tuple[set[str], set[str]]:
+    def _extract_json_ld_categories(
+        self,
+        soup: BeautifulSoup,
+        json_ld_blocks: Sequence[Any] | None = None,
+    ) -> tuple[set[str], set[str]]:
         store_cats: set[str] = set()
         product_cats: set[str] = set()
-        scripts = soup.find_all(
-            "script",
-            type=lambda t: t and "application/ld+json" in t.lower(),
-        )
-        for s in scripts:
-            content = s.string or s.get_text()
-            if not content or not content.strip():
-                continue
-            try:
-                data = json.loads(content)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                continue
+        blocks = json_ld_blocks if json_ld_blocks is not None else parse_json_ld_blocks(soup)
+        for data in blocks:
             self._collect_json_ld_categories(data, store_cats, product_cats)
         return store_cats, product_cats
 

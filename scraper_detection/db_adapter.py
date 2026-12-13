@@ -434,19 +434,22 @@ class D1DatabaseMapper:
         for link in result.social_links:
             if not isinstance(link, SocialLinkRecord):
                 continue
+            parsed_social_url = parse_http_url(link.url)
+            if parsed_social_url is None:
+                raise ValueError(f"Invalid social link URL for '{link.platform}': {link.url!r}")
             src_url = _resolve_required_source_url(
                 link.source_url,
                 valid_base_url,
                 context=f"social link '{link.platform}'",
             )
-            dedup_key = (link.platform, link.url)
+            dedup_key = (link.platform, parsed_social_url[0])
             if dedup_key in seen_social_keys:
                 continue
             seen_social_keys.add(dedup_key)
             social_rows.append(
                 D1SocialLinkRow(
                     platform=link.platform,
-                    url=link.url,
+                    url=parsed_social_url[0],
                     follower_count=link.follower_count,
                     source_url=src_url,
                 )

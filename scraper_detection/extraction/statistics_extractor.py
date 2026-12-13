@@ -139,6 +139,8 @@ class ProductStatisticsExtractor:
         manifest: Any = None,
         base_url: str = "",
         parse_errors: Sequence[Any] | None = None,
+        *,
+        _soups: dict[int, BeautifulSoup] | None = None,
     ) -> ProductStatistics:
         """Compute ProductStatistics and canonical EvidenceRecords without fabricating totals."""
         now = datetime.now(timezone.utc)
@@ -316,6 +318,7 @@ class ProductStatisticsExtractor:
             record_list=record_list,
             sample_size=sample_size,
             manifest=manifest,
+            _soups=_soups,
         )
 
         if auth_count is not None:
@@ -454,6 +457,8 @@ class ProductStatisticsExtractor:
         record_list: Sequence[Any],
         sample_size: int,
         manifest: Any,
+        *,
+        _soups: dict[int, BeautifulSoup] | None = None,
     ) -> tuple[int | None, EvidenceMethod, str, float, bool]:
         """Detect explicit authoritative catalog count and verify against CrawlBundle.manifest.
 
@@ -492,10 +497,12 @@ class ProductStatisticsExtractor:
             )
 
             is_full_catalog_page = self._is_full_catalog_url(rec_url)
+            soup: BeautifulSoup | None = _soups.get(id(rec)) if _soups is not None else None
+            if soup is None and isinstance(html, str) and html.strip():
+                soup = BeautifulSoup(html, "html.parser")
 
             # 1. JSON-LD CollectionPage / OfferCatalog / SearchResultsPage / full-catalog ItemList
-            if isinstance(html, str) and html.strip():
-                soup = BeautifulSoup(html, "html.parser")
+            if soup is not None:
                 for script in soup.find_all(
                     "script",
                     type=lambda t: t and "application/ld+json" in t.lower(),
@@ -520,8 +527,8 @@ class ProductStatisticsExtractor:
                 text_sources: list[str] = []
                 if isinstance(visible_text, str) and visible_text.strip():
                     text_sources.append(visible_text)
-                elif isinstance(html, str) and html.strip():
-                    text_sources.append(BeautifulSoup(html, "html.parser").get_text(" ", strip=True))
+                elif soup is not None:
+                    text_sources.append(soup.get_text(" ", strip=True))
 
                 for txt in text_sources:
                     for pat in PAGINATION_TOTAL_PATTERNS:

@@ -1,7 +1,7 @@
 # Developer 3 — Day 13 False-Positive Review & Fixture Expansion Log
 
-**Branch:** `feature/dev3-scraper-detection`  
-**Baseline Commit:** `f830987`  
+- **Branch:** `feature/dev3-scraper-detection`
+- **Baseline Commit:** `f830987`
 
 This log documents all fingerprints audited across `PlatformDetector`, `MarketingDetector`, `SMSDetector`, `ReviewAppDetector`, and `normalization.py`, along with surgical rule fixes, trade-offs, and expanded fixtures/tests. All detections remain presence-only (`active_usage_proved=False`), and no D4 scoring policy or D1 DB schema changes were introduced.
 

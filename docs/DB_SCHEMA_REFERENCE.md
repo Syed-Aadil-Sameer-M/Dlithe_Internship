@@ -1,16 +1,16 @@
 # Store Research Tool — Database Schema Documentation
 
-**Schema File Reference:** `store_research_tool_final_schema.sql`  
-**Database Engine:** SQLite MVP (`PRAGMA foreign_keys = ON`)  
-**Scope Note:** Includes `research_pages`; excludes `research_observations`  
-**Owner:** Developer 1 (Backend Core & Persistence)  
-**D3 Role:** Read/Contract alignment only (D3 runs in-memory on branch `feature/dev3-scraper-detection` and produces `StoreExtractionResult` + `EvidenceRecord`s for D1 persistence)
+- **Schema File Reference:** `store_research_tool_final_schema.sql`
+- **Database Engine:** SQLite MVP (`PRAGMA foreign_keys = ON`)
+- **Scope Note:** Includes `research_pages`; excludes `research_observations`
+- **Owner:** Developer 1 (Backend Core & Persistence)
+- **D3 Role:** Read/Contract alignment only (D3 runs in-memory on branch `feature/dev3-scraper-detection` and produces `StoreExtractionResult` + `EvidenceRecord`s for D1 persistence)
 
 ---
 
 ## 1. Overview
 
-The active database schema consists of **8 tables**, **15 indexes**, and **1 SQL view**.  
+The active database schema consists of **8 tables**, **15 indexes**, and **1 SQL view**.
 It replaces the earlier Week 1 Supabase PostgreSQL plan (`stores`, `research_runs`, `field_evidence`, `cache_entries`) with a self-contained SQLite MVP schema enforcing strict `CHECK` constraints, `NOT NULL` guarantees, `UNIQUE` keys, `json_valid(...)` checks, and `ON DELETE CASCADE` foreign key chains.
 
 ### Entity-Relationship Diagram
@@ -185,7 +185,8 @@ Per-URL crawl discovery, HTTP fetch status, relevance, and page metadata trackin
 | `discovered_at` | `TEXT` | `NOT NULL DEFAULT (datetime('now'))` | Discovery timestamp |
 | `fetched_at` | `TEXT` | Nullable | Fetch timestamp |
 
-**Table Constraint:** `UNIQUE (crawl_id, url)`  
+**Table Constraint:** `UNIQUE (crawl_id, url)`
+
 **Indexes:**
 - `idx_research_pages_crawl` on `research_pages(crawl_id)`
 - `idx_research_pages_status` on `research_pages(crawl_id, crawl_status)`

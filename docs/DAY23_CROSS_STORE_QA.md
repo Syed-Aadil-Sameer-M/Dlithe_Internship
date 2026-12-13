@@ -1,8 +1,8 @@
 # Developer 3 — Day 23: Cross-Store QA Report
 
-**Branch:** `feature/dev3-scraper-detection`  
-**Pipeline Tested:** `D3ExtractionPipeline` / `extract_store_data()` + `D1DatabaseMapper` (`map_extraction_result_to_db()`)  
-**Automated Verification:** `.\.venv\Scripts\python.exe -m pytest -v tests\test_d3_day23_cross_store_qa.py` -> **`20 passed in 0.61s`**; full suite -> **`309 passed, 5 xfailed in 1.90s`**
+- **Branch:** `feature/dev3-scraper-detection`
+- **Pipeline Tested:** `D3ExtractionPipeline` / `extract_store_data()` + `D1DatabaseMapper` (`map_extraction_result_to_db()`)
+- **Automated Verification:** `.\.venv\Scripts\python.exe -m pytest -v tests\test_d3_day23_cross_store_qa.py` -> **`20 passed in 0.61s`**; full suite -> **`309 passed, 5 xfailed in 1.90s`**
 
 ---
 

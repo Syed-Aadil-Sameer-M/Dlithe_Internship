@@ -35,6 +35,7 @@ CANONICAL_TECHNOLOGY_ALIASES: dict[str, tuple[str, str]] = {
     "smsbump": ("SMSBump", "sms"),
     "smsbump.com": ("SMSBump", "sms"),
     "smsbump.yotpo.com": ("SMSBump", "sms"),
+    "sms-bump.yotpo.com": ("SMSBump", "sms"),
     "yotpo smsbump": ("SMSBump", "sms"),
     "smsbump by yotpo": ("SMSBump", "sms"),
     # Reviews
@@ -88,6 +89,7 @@ def normalize_technology_name(
             host == "smsbump"
             or _host_matches_domain(host, "smsbump.com")
             or _host_matches_domain(host, "smsbump.yotpo.com")
+            or _host_matches_domain(host, "sms-bump.yotpo.com")
         ):
             return "SMSBump", "sms"
         if _host_matches_domain(host, "stamped.io"):

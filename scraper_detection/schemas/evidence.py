@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -36,7 +37,9 @@ class EvidenceRecord:
     confidence: float
 
     def __post_init__(self):
-        if not 0.0 <= self.confidence <= 1.0:
+        if isinstance(self.confidence, bool) or not isinstance(self.confidence, (int, float)):
+            raise ValueError("Confidence must be between 0.0 and 1.0")
+        if not math.isfinite(self.confidence) or not 0.0 <= self.confidence <= 1.0:
             raise ValueError("Confidence must be between 0.0 and 1.0")
 
 
@@ -102,7 +105,7 @@ def parse_http_url(raw_url: Any) -> tuple[str, str] | None:
     if not isinstance(raw_url, str):
         return None
     cleaned = raw_url.strip()
-    if not cleaned or any(ch.isspace() for ch in cleaned):
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         return None
     try:
         parsed = urlparse(cleaned)
@@ -137,7 +140,10 @@ def status_to_db_value(status: EvidenceStatus | str | None) -> str:
     if status is None:
         return "not_observed"
     raw = status.value if isinstance(status, Enum) else str(status)
-    return raw.strip().lower().replace(" ", "_")
+    normalized = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    if normalized == "not_found":
+        return "not_observed"
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -191,7 +197,7 @@ sample_product_title = EvidenceRecord(
     value="Example Product",
     status=EvidenceStatus.FOUND,
     source_url="https://example.com/product/example-product",
-    observed_at=datetime.now(),
+    observed_at=datetime.now(timezone.utc),
     method=EvidenceMethod.JSON_LD,
     confidence=1.0,
 )
@@ -201,7 +207,7 @@ sample_product_price = EvidenceRecord(
     value=999.00,
     status=EvidenceStatus.FOUND,
     source_url="https://example.com/product/example-product",
-    observed_at=datetime.now(),
+    observed_at=datetime.now(timezone.utc),
     method=EvidenceMethod.JSON_LD,
     confidence=1.0,
 )
@@ -211,7 +217,7 @@ sample_product_currency = EvidenceRecord(
     value="INR",
     status=EvidenceStatus.FOUND,
     source_url="https://example.com/product/example-product",
-    observed_at=datetime.now(),
+    observed_at=datetime.now(timezone.utc),
     method=EvidenceMethod.JSON_LD,
     confidence=1.0,
 )
@@ -221,7 +227,7 @@ sample_product_missing = EvidenceRecord(
     value=None,
     status=EvidenceStatus.NOT_OBSERVED,
     source_url="https://example.com/product/example-product",
-    observed_at=datetime.now(),
+    observed_at=datetime.now(timezone.utc),
     method=EvidenceMethod.DOM,
     confidence=1.0,
 )

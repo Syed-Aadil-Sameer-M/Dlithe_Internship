@@ -1,8 +1,8 @@
 # Developer 3 — Day 16: Signup & Offer Evidence Refinements
 
-**Branch:** `feature/dev3-scraper-detection`  
-**Modules:** `scraper_detection/extraction/observation_extractor.py`, `scraper_detection/pipeline.py`  
-**Test Suites:** `tests/test_d3_day16_signup_offer_evidence.py`, `tests/test_d3_day10_observation_mapping.py`, `tests/test_d3_day15_20_refinements.py`
+- **Branch:** `feature/dev3-scraper-detection`
+- **Modules:** `scraper_detection/extraction/observation_extractor.py`, `scraper_detection/pipeline.py`
+- **Test Suites:** `tests/test_d3_day16_signup_offer_evidence.py`, `tests/test_d3_day10_observation_mapping.py`, `tests/test_d3_day15_20_refinements.py`
 
 ---
 
@@ -31,7 +31,7 @@
 - **Actual text sample preservation:** Stores the concise verified snippet in `discount_text_sample` alongside `has_discount_offer = FOUND`.
 - **Promo / coupon codes (`promotion.discount_code`):** Kept internal (`INTERNAL_OBSERVATION_FIELDS`), extracted only from explicit promo/coupon contexts (`DISCOUNT_CODE_EXPLICIT_REGEX`, `extra_signals`), filtering non-code words (`NONE`, `FREE`, `SAVE`, `ZIP code`, `error code`, etc.).
 - **Expired & negated offers:**
-  - Explicit negations (`DISCOUNT_NEGATION_REGEX`, `CODE_NEGATION_REGEX`, e.g., `"We never offer any discounts or promo codes"`) never match positive offers (`Not observed`).
+  - Explicit negations (`DISCOUNT_NEGATION_REGEX`, `CODE_NEGATION_REGEX`, e.g., `"We never offer any discounts or promo codes"`, `"We do not offer free shipping"`, `"No free shipping"`) never match positive offers (`Not observed`).
   - Expired/ended offer text (`EXPIRED_OFFER_REGEX`: `"expired"`, `"ended"`, `"no longer valid"`, `"no longer active"`, `"no longer available"`) never emits active `FOUND`. When observed inside a popup or explicit promo slot (`extra_signals["discount_offer"|"promo_text"|"offer"]`), status becomes `Unverified` (`value=None`, `0.50`).
 - **Ambiguous promo wording:** Vague promo claims without verified terms (`AMBIGUOUS_OFFER_REGEX` inside a popup or dedicated promo key) emit `Unverified` (`value=None`, `0.50`), whereas general merchandising text on normal pages emits `Not observed`.
 

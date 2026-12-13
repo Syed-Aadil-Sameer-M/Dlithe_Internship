@@ -7,16 +7,23 @@ Strictly adheres to the EvidenceRecord contract and never fabricates or guesses 
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Iterable, Sequence
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup
 
+from scraper_detection._html_utils import (
+    get_record_field,
+    get_record_url,
+    has_accessible_capture,
+    matches_pattern,
+)
 from scraper_detection.detection._utils import (
-    extract_inline_js_text,
+    _BLOCK_COMMENT_RE,
+    _LINE_COMMENT_RE,
+    _NON_JS_SCRIPT_TYPES,
     extract_url_match_target,
 )
 from scraper_detection.schemas.evidence import (
@@ -348,12 +355,14 @@ class PlatformDetector:
         source_url: str = "",
         observed_at: datetime | None = None,
         script_urls: Sequence[str] | None = None,
+        *,
+        _soup: BeautifulSoup | None = None,
     ) -> PlatformDetectionResult:
         """Detect e-commerce platform from rendered HTML and asset URLs."""
         if observed_at is None:
             observed_at = datetime.now(timezone.utc)
 
-        if not html or not html.strip():
+        if (not html or not html.strip()) and not script_urls:
             empty_evidence = EvidenceRecord(
                 field=PLATFORM_FIELD_KEY,
                 value=None,
@@ -370,11 +379,11 @@ class PlatformDetector:
                 confidence_breakdown={"total_matches": 0},
             )
 
-        soup = BeautifulSoup(html, "html.parser")
+        soup = _soup if _soup is not None else BeautifulSoup(html or "", "html.parser")
 
         # 1. Collect all matching indicators across all platform rules
         matched_indicators = self._collect_matched_indicators(
-            soup, html, script_urls, source_url=source_url, observed_at=observed_at
+            soup, html or "", script_urls, source_url=source_url, observed_at=observed_at
         )
 
         # 2. Score platforms and determine primary candidate
@@ -387,37 +396,25 @@ class PlatformDetector:
 
         return result
 
-    def detect_from_crawl_record(self, record: Any) -> PlatformDetectionResult:
+    def detect_from_crawl_record(
+        self,
+        record: Any,
+        *,
+        _soup: BeautifulSoup | None = None,
+    ) -> PlatformDetectionResult:
         """Detect platform from a D2 CrawlRecord object, dict, or duck-type."""
         now = datetime.now(timezone.utc)
         if record is None:
             return self.detect_from_html("", "", now)
 
-        # Respect access_state
-        access_state = getattr(record, "access_state", None)
-        if access_state is None and isinstance(record, dict):
-            access_state = record.get("access_state")
-
+        access_state = get_record_field(record, "access_state")
         access_state_str = (
             access_state.value
             if isinstance(access_state, Enum)
             else str(access_state or "Accessible")
         )
-
-        source_url = (
-            getattr(record, "source_url", "")
-            or getattr(record, "canonical_url", "")
-        )
-        if not source_url and isinstance(record, dict):
-            source_url = record.get("source_url") or record.get("canonical_url", "")
-
-        fetch_ts = getattr(record, "fetch_timestamp", None)
-        if fetch_ts is None and isinstance(record, dict):
-            fetch_ts = record.get("fetch_timestamp")
-
-        observed_at = parse_iso_timestamp(fetch_ts)
-        if observed_at is None:
-            observed_at = now
+        source_url = get_record_url(record)
+        observed_at = parse_iso_timestamp(get_record_field(record, "fetch_timestamp")) or now
 
         # Inaccessible / non-accessible pages yield their preserved status
         inaccessible_status = map_access_state(access_state)
@@ -438,22 +435,40 @@ class PlatformDetector:
                 confidence_breakdown={"reason": f"Page access state is {access_state_str}"},
             )
 
-        html = getattr(record, "rendered_html", "")
-        if not html and isinstance(record, dict):
-            html = record.get("rendered_html", "")
+        if not has_accessible_capture(record, include_scripts=True):
+            evidence = EvidenceRecord(
+                field=PLATFORM_FIELD_KEY,
+                value=None,
+                status=EvidenceStatus.UNAVAILABLE,
+                source_url=source_url,
+                observed_at=observed_at,
+                method=EvidenceMethod.DOM,
+                confidence=1.0,
+            )
+            return PlatformDetectionResult(
+                evidence=evidence,
+                platform=None,
+                matched_indicators=[],
+                confidence_breakdown={"reason": "Accessible record lacked HTML, visible text, and script URLs"},
+            )
 
-        script_urls = getattr(record, "script_urls", None)
-        if script_urls is None and isinstance(record, dict):
-            script_urls = record.get("script_urls")
+        html = get_record_field(record, "rendered_html", "") or ""
+        script_urls = get_record_field(record, "script_urls")
 
         return self.detect_from_html(
             html=html,
             source_url=source_url,
             observed_at=observed_at,
             script_urls=script_urls,
+            _soup=_soup,
         )
 
-    def detect_from_crawl_records(self, records: Iterable[Any]) -> PlatformDetectionResult:
+    def detect_from_crawl_records(
+        self,
+        records: Iterable[Any],
+        *,
+        _soups: dict[int, BeautifulSoup] | None = None,
+    ) -> PlatformDetectionResult:
         """Aggregate platform detection indicators across multiple CrawlRecords (e.g. CrawlBundle)."""
         all_matched_indicators: list[FingerprintIndicator] = []
         best_source_url = ""
@@ -461,21 +476,15 @@ class PlatformDetector:
         now = datetime.now(timezone.utc)
         record_count = 0
         has_accessible = False
+        has_accessible_capture_any = False
         has_blocked = False
         has_unavailable = False
         has_error = False
 
         for rec in records:
             record_count += 1
-            access_state = getattr(rec, "access_state", None)
-            if access_state is None and isinstance(rec, dict):
-                access_state = rec.get("access_state")
-
-            fetch_ts = getattr(rec, "fetch_timestamp", None)
-            if fetch_ts is None and isinstance(rec, dict):
-                fetch_ts = rec.get("fetch_timestamp")
-
-            rec_dt = parse_iso_timestamp(fetch_ts)
+            access_state = get_record_field(rec, "access_state")
+            rec_dt = parse_iso_timestamp(get_record_field(rec, "fetch_timestamp"))
             if rec_dt is not None:
                 if earliest_time is None or rec_dt < earliest_time:
                     earliest_time = rec_dt
@@ -483,6 +492,8 @@ class PlatformDetector:
             inaccessible_status = map_access_state(access_state)
             if inaccessible_status is None:
                 has_accessible = True
+                if has_accessible_capture(rec, include_scripts=True):
+                    has_accessible_capture_any = True
             elif inaccessible_status == EvidenceStatus.BLOCKED:
                 has_blocked = True
             elif inaccessible_status == EvidenceStatus.UNAVAILABLE:
@@ -490,7 +501,8 @@ class PlatformDetector:
             elif inaccessible_status == EvidenceStatus.ERROR:
                 has_error = True
 
-            res = self.detect_from_crawl_record(rec)
+            rec_soup = _soups.get(id(rec)) if _soups is not None else None
+            res = self.detect_from_crawl_record(rec, _soup=rec_soup)
             if not best_source_url and res.evidence.source_url:
                 best_source_url = res.evidence.source_url
 
@@ -499,12 +511,12 @@ class PlatformDetector:
 
         effective_time = earliest_time if earliest_time is not None else now
 
-        # If no records were accessible and no indicators were found, aggregate by priority:
+        # If no records had accessible usable content and no indicators were found, aggregate by priority:
         # Blocked > Unavailable > Error
-        if record_count > 0 and not has_accessible and not all_matched_indicators:
+        if record_count > 0 and (not has_accessible or not has_accessible_capture_any) and not all_matched_indicators:
             if has_blocked:
                 aggregate_status = EvidenceStatus.BLOCKED
-            elif has_unavailable:
+            elif has_unavailable or has_accessible:
                 aggregate_status = EvidenceStatus.UNAVAILABLE
             else:
                 aggregate_status = EvidenceStatus.ERROR
@@ -560,14 +572,19 @@ class PlatformDetector:
             raw_indicators=raw_indicators,
         )
 
-    def detect_from_crawl_bundle(self, crawl_bundle: Any) -> PlatformDetectionResult:
+    def detect_from_crawl_bundle(
+        self,
+        crawl_bundle: Any,
+        *,
+        _soups: dict[int, BeautifulSoup] | None = None,
+    ) -> PlatformDetectionResult:
         """Detect platform from a CrawlBundle or record collection."""
         records = getattr(crawl_bundle, "records", None)
         if records is None and isinstance(crawl_bundle, dict):
             records = crawl_bundle.get("records")
         if records is None and isinstance(crawl_bundle, (list, tuple)):
             records = crawl_bundle
-        return self.detect_from_crawl_records(records or [])
+        return self.detect_from_crawl_records(records or [], _soups=_soups)
 
     def _collect_matched_indicators(
         self,
@@ -581,50 +598,92 @@ class PlatformDetector:
         matched: list[FingerprintIndicator] = []
         matched_script_urls_by_platform: dict[str, set[str]] = {}
 
-        # Gather page asset URLs (deduplicated preserving order)
-        raw_script_srcs = [
-            s["src"].strip() for s in soup.find_all("script", src=True) if s.get("src")
-        ]
+        # Single DOM pass to gather scripts, links, meta tags, inline JS, classes, attrs, and forms
+        raw_script_srcs: list[str] = []
+        raw_link_hrefs: list[str] = []
+        meta_tags: list[Any] = []
+        inline_chunks: list[str] = []
+        body_classes = ""
+        class_strings: list[str] = []
+        attr_entries: list[tuple[str, str, str]] = []
+        form_actions: list[str] = []
+        form_inputs: list[tuple[str, str]] = []
+
+        for el in soup.find_all(True):
+            tag_name = el.name
+            if tag_name == "script":
+                src = el.get("src")
+                if src:
+                    stripped_src = str(src).strip()
+                    if stripped_src:
+                        raw_script_srcs.append(stripped_src)
+                else:
+                    script_type = str(el.get("type") or "").strip().lower()
+                    if script_type not in _NON_JS_SCRIPT_TYPES:
+                        raw_js = el.string or el.get_text()
+                        if raw_js and raw_js.strip():
+                            stripped_js = _BLOCK_COMMENT_RE.sub(" ", raw_js)
+                            stripped_js = _LINE_COMMENT_RE.sub("", stripped_js)
+                            if stripped_js.strip():
+                                inline_chunks.append(stripped_js)
+            elif tag_name == "link":
+                href = el.get("href")
+                if href:
+                    stripped_href = str(href).strip()
+                    if stripped_href:
+                        raw_link_hrefs.append(stripped_href)
+            elif tag_name == "meta":
+                meta_tags.append(el)
+            elif tag_name == "form":
+                action = el.get("action")
+                if action is not None:
+                    form_actions.append(str(action))
+            elif tag_name == "input" and el.find_parent("form") is not None:
+                inp_name = str(el.get("name") or "").strip().lower()
+                inp_str = " ".join(f"{k}={v}" for k, v in el.attrs.items())
+                form_inputs.append((inp_name, inp_str))
+
+            cls_val = el.get("class")
+            if cls_val:
+                cls_str = " ".join(cls_val) if isinstance(cls_val, list) else str(cls_val)
+                if tag_name == "body" and not body_classes:
+                    body_classes = cls_str
+                if cls_str:
+                    class_strings.append(cls_str)
+
+            for attr_name, attr_val in el.attrs.items():
+                attr_val_str = " ".join(str(v) for v in attr_val) if isinstance(attr_val, list) else str(attr_val)
+                attr_entries.append((attr_name, attr_val_str, f"{attr_name}={attr_val_str}"))
+
         if extra_script_urls:
             raw_script_srcs.extend(s.strip() for s in extra_script_urls if s and s.strip())
         script_srcs = list(dict.fromkeys(raw_script_srcs))
-
-        link_hrefs = list(
-            dict.fromkeys(
-                lnk["href"].strip() for lnk in soup.find_all("link", href=True) if lnk.get("href")
-            )
-        )
+        link_hrefs = list(dict.fromkeys(raw_link_hrefs))
         all_asset_urls = script_srcs + link_hrefs
-
-        # Gather meta tags
-        meta_tags = soup.find_all("meta")
-
-        # Gather inline scripts text (JavaScript only, comments stripped)
-        inline_scripts_blob = extract_inline_js_text(soup)
-
-        # Gather body classes
-        body_tag = soup.find("body")
-        body_classes = " ".join(body_tag.get("class", [])) if body_tag and isinstance(body_tag.get("class"), list) else str(body_tag.get("class", "") if body_tag else "")
+        inline_scripts_blob = "\n".join(inline_chunks)
 
         for rule in self.rules:
             # 1. script_url rules
             if rule.signal_type == "script_url":
+                first_match: str | None = None
                 for src in script_srcs:
                     if self._matches_pattern(extract_url_match_target(src), rule.pattern, rule.is_regex):
                         matched_script_urls_by_platform.setdefault(rule.platform, set()).add(src.lower())
-                        matched.append(
-                            FingerprintIndicator(
-                                platform=rule.platform,
-                                signal_type=rule.signal_type,
-                                indicator_name=rule.indicator_name,
-                                matched_value=src,
-                                strength=rule.strength,
-                                method=rule.method,
-                                source_url=source_url,
-                                observed_at=observed_at,
-                            )
+                        if first_match is None:
+                            first_match = src
+                if first_match is not None:
+                    matched.append(
+                        FingerprintIndicator(
+                            platform=rule.platform,
+                            signal_type=rule.signal_type,
+                            indicator_name=rule.indicator_name,
+                            matched_value=first_match,
+                            strength=rule.strength,
+                            method=rule.method,
+                            source_url=source_url,
+                            observed_at=observed_at,
                         )
-                        break
+                    )
 
             # 2. asset_url rules (skip if identical underlying URL already matched script_url)
             elif rule.signal_type == "asset_url":
@@ -652,6 +711,10 @@ class PlatformDetector:
                 for meta in meta_tags:
                     if rule.indicator_name == "woocommerce_generator_meta":
                         if str(meta.get("name") or "").strip().lower() != "generator":
+                            continue
+                    elif rule.indicator_name in ("shopify_meta_wallet", "shopify_meta_checkout_api"):
+                        meta_identity = f"{meta.get('name') or ''} {meta.get('id') or ''}"
+                        if not self._matches_pattern(meta_identity, rule.pattern, rule.is_regex):
                             continue
                     meta_str = " ".join(
                         f"{k}={v}" for k, v in meta.attrs.items() if isinstance(v, str)
@@ -689,7 +752,6 @@ class PlatformDetector:
 
             # 5. html_class rules
             elif rule.signal_type == "html_class":
-                # Check in body class or any tag with matching class
                 if self._matches_pattern(body_classes, rule.pattern, rule.is_regex):
                     matched.append(
                         FingerprintIndicator(
@@ -704,9 +766,7 @@ class PlatformDetector:
                         )
                     )
                 elif rule.indicator_name != "woocommerce_body_class":
-                    # Check if any element in DOM has matching class
-                    for el in soup.find_all(attrs={"class": True}):
-                        cls_str = " ".join(el.get("class", [])) if isinstance(el.get("class"), list) else str(el.get("class", ""))
+                    for cls_str in class_strings:
                         if self._matches_pattern(cls_str, rule.pattern, rule.is_regex):
                             matched.append(
                                 FingerprintIndicator(
@@ -724,92 +784,73 @@ class PlatformDetector:
 
             # 6. html_attribute rules
             elif rule.signal_type == "html_attribute":
-                has_attr = False
-                for el in soup.find_all(True):
-                    for attr_name, attr_val in el.attrs.items():
-                        attr_val_str = " ".join(str(v) for v in attr_val) if isinstance(attr_val, list) else str(attr_val)
-                        full_attr = f"{attr_name}={attr_val_str}"
-                        if rule.indicator_name == "shopify_section_id":
-                            is_match = attr_name.lower() == "id" and attr_val_str.startswith("shopify-section-")
-                        elif rule.indicator_name == "shopify_data_attribute":
-                            lower_attr = attr_name.lower()
-                            is_match = lower_attr == "data-shopify" or lower_attr.startswith("data-shopify-")
-                        else:
-                            is_match = self._matches_pattern(full_attr, rule.pattern, rule.is_regex) or self._matches_pattern(attr_name, rule.pattern, rule.is_regex)
+                for attr_name, attr_val_str, full_attr in attr_entries:
+                    if rule.indicator_name == "shopify_section_id":
+                        is_match = attr_name.lower() == "id" and attr_val_str.startswith("shopify-section-")
+                    elif rule.indicator_name == "shopify_data_attribute":
+                        lower_attr = attr_name.lower()
+                        is_match = lower_attr == "data-shopify" or lower_attr.startswith("data-shopify-")
+                    else:
+                        is_match = self._matches_pattern(full_attr, rule.pattern, rule.is_regex) or self._matches_pattern(attr_name, rule.pattern, rule.is_regex)
 
-                        if is_match:
-                            matched.append(
-                                FingerprintIndicator(
-                                    platform=rule.platform,
-                                    signal_type=rule.signal_type,
-                                    indicator_name=rule.indicator_name,
-                                    matched_value=full_attr,
-                                    strength=rule.strength,
-                                    method=rule.method,
-                                    source_url=source_url,
-                                    observed_at=observed_at,
-                                )
+                    if is_match:
+                        matched.append(
+                            FingerprintIndicator(
+                                platform=rule.platform,
+                                signal_type=rule.signal_type,
+                                indicator_name=rule.indicator_name,
+                                matched_value=full_attr,
+                                strength=rule.strength,
+                                method=rule.method,
+                                source_url=source_url,
+                                observed_at=observed_at,
                             )
-                            has_attr = True
-                            break
-                    if has_attr:
+                        )
                         break
 
             # 7. form_action or form_attribute rules
-            elif rule.signal_type in ("form_action", "form_attribute"):
-                for form in soup.find_all("form"):
-                    if rule.signal_type == "form_action":
-                        action = form.get("action", "")
-                        if self._matches_pattern(extract_url_match_target(action), rule.pattern, rule.is_regex):
-                            matched.append(
-                                FingerprintIndicator(
-                                    platform=rule.platform,
-                                    signal_type=rule.signal_type,
-                                    indicator_name=rule.indicator_name,
-                                    matched_value=action,
-                                    strength=rule.strength,
-                                    method=rule.method,
-                                    source_url=source_url,
-                                    observed_at=observed_at,
-                                )
+            elif rule.signal_type == "form_action":
+                for action in form_actions:
+                    if self._matches_pattern(extract_url_match_target(action), rule.pattern, rule.is_regex):
+                        matched.append(
+                            FingerprintIndicator(
+                                platform=rule.platform,
+                                signal_type=rule.signal_type,
+                                indicator_name=rule.indicator_name,
+                                matched_value=action,
+                                strength=rule.strength,
+                                method=rule.method,
+                                source_url=source_url,
+                                observed_at=observed_at,
                             )
-                            break
+                        )
+                        break
+            elif rule.signal_type == "form_attribute":
+                for inp_name, inp_str in form_inputs:
+                    if rule.indicator_name == "magento_form_key":
+                        is_match = inp_name == "form_key"
                     else:
-                        # Check inputs inside form for form_attribute rules
-                        matched_inp = False
-                        for inp in form.find_all("input"):
-                            inp_str = " ".join(f"{k}={v}" for k, v in inp.attrs.items())
-                            if rule.indicator_name == "magento_form_key":
-                                is_match = str(inp.get("name") or "").strip().lower() == "form_key"
-                            else:
-                                is_match = self._matches_pattern(inp_str, rule.pattern, rule.is_regex)
-                            if is_match:
-                                matched.append(
-                                    FingerprintIndicator(
-                                        platform=rule.platform,
-                                        signal_type=rule.signal_type,
-                                        indicator_name=rule.indicator_name,
-                                        matched_value=inp_str,
-                                        strength=rule.strength,
-                                        method=rule.method,
-                                        source_url=source_url,
-                                        observed_at=observed_at,
-                                    )
-                                )
-                                matched_inp = True
-                                break
-                        if matched_inp:
-                            break
+                        is_match = self._matches_pattern(inp_str, rule.pattern, rule.is_regex)
+                    if is_match:
+                        matched.append(
+                            FingerprintIndicator(
+                                platform=rule.platform,
+                                signal_type=rule.signal_type,
+                                indicator_name=rule.indicator_name,
+                                matched_value=inp_str,
+                                strength=rule.strength,
+                                method=rule.method,
+                                source_url=source_url,
+                                observed_at=observed_at,
+                            )
+                        )
+                        break
 
         return matched
 
     def _matches_pattern(self, target: str, pattern: str, is_regex: bool) -> bool:
         """Match pattern against target string deterministically."""
-        if not target:
-            return False
-        if is_regex:
-            return bool(re.search(pattern, target, flags=re.IGNORECASE))
-        return pattern.lower() in target.lower()
+        return matches_pattern(target, pattern, is_regex)
 
     def _evaluate_platform_scores(
         self,

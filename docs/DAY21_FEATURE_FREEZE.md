@@ -1,9 +1,9 @@
 # Developer 3 (D3) — Day 21 Feature Freeze Specification
 
-**Branch:** `feature/dev3-scraper-detection`  
-**Owner:** Developer 3 (Deterministic Scraping, Store Profile & Technology Detection)  
-**Target Production Database:** PostgreSQL with Supabase (`origin/feature/dev1-backend-core`)  
-**Verification Baseline:** `283 passed, 5 xfailed` (`pytest -v`; 5 expected SQLite-MVP contract `xfail`s in `tests/test_d3_sqlite_compatibility.py`)
+- **Branch:** `feature/dev3-scraper-detection`
+- **Owner:** Developer 3 (Deterministic Scraping, Store Profile & Technology Detection)
+- **Target Production Database:** PostgreSQL with Supabase (`origin/feature/dev1-backend-core`)
+- **Verification Baseline:** `318 passed` (`pytest -v`; SQLite-specific compatibility tests removed as production uses PostgreSQL with Supabase)
 
 ---
 
@@ -46,8 +46,9 @@
   - `>= 0.65` -> `"medium"`
   - `< 0.65` -> `"low"`
 - **URL & Timestamp Provenance:**
-  - `parse_http_url()` validates HTTP/HTTPS scheme, non-empty ASCII/IDNA host, port bounds, and absence of credentials or embedded whitespace.
+  - `parse_http_url()` validates HTTP/HTTPS scheme, non-empty ASCII/IDNA host, port bounds, and absence of credentials, control characters, or embedded whitespace.
   - `parse_iso_timestamp()` normalizes ISO-8601 strings and naive `datetime` values cleanly into UTC-aware `datetime` instances. Earliest accessible record timestamp is preserved on multi-page aggregation.
+  - `status_to_db_value()` maps all six `EvidenceStatus` values (plus legacy `"not_found"` -> `"not_observed"`) to PostgreSQL-compatible lowercase strings.
 
 ### 1.3 D1 Database Adapter Payload (`scraper_detection/db_adapter.py`)
 
@@ -80,11 +81,12 @@
 | `review` | **Stamped** | `REVIEW_RULES` (6 rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_day9_indicators.py`, `test_d3_day17_tech_matrix.py` |
 | `review` | **Judge.me** | `REVIEW_RULES` (5 rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_day9_indicators.py`, `test_d3_day17_tech_matrix.py` |
 
-- **Canonical Alias Map (`CANONICAL_TECHNOLOGY_ALIASES`, 19 entries):** Maps vendor/domain variants (`cdn.shopify.com`, `adobe commerce`, `smsbump.yotpo.com`, `yotpo smsbump`, `smsbump by yotpo`, `stamped.io`, `stampedio`, `judgeme`, etc.) via `normalize_technology_name()` and merges multi-page observations cleanly inside `NormalizedTechnologyProfile` (`StoreExtractionResult.technology_profile`).
+- **Canonical Alias Map (`CANONICAL_TECHNOLOGY_ALIASES`, 20 entries):** Maps vendor/domain variants (`cdn.shopify.com`, `adobe commerce`, `smsbump.yotpo.com`, `sms-bump.yotpo.com`, `yotpo smsbump`, `smsbump by yotpo`, `stamped.io`, `stampedio`, `judgeme`, etc.) via `normalize_technology_name()` and merges multi-page observations cleanly inside `NormalizedTechnologyProfile` (`StoreExtractionResult.technology_profile`).
 - **False-Positive Boundaries Preserved:**
   - Public script/widget detection sets `active_usage_proved = False`.
-  - `sms-bump.yotpo.com` is isolated strictly to `SMSBump` (`sms`) and never triggers `Yotpo` (`review`).
+  - `sms-bump.yotpo.com` and `smsbump.yotpo.com` are isolated strictly to `SMSBump` (`sms`) and never trigger `Yotpo` (`review`).
   - HTML comments/prose mentions, wrong third-party CDN hosts, and disabled scripts do not produce `FOUND` technology detections; weak single signals stay `UNVERIFIED`.
+  - `Okendo` script detection covers both `cdn.okendo.io` and `cdn-static.okendo.io`.
 
 ---
 
@@ -124,12 +126,12 @@
 
 ## 6. Pending D1 / D4 / D5 Integration Dependencies (Outside D3)
 
-1. **D1 Backend (`origin/feature/dev1-backend-core` — `backend/app/services/pipeline_factory.py` & repository):**
-   - Route `StoreExtractionResult` through `map_extraction_result_to_db(result)` instead of reading raw attributes directly.
-   - Persist `platform_evidence` (`stores.platform_evidence`), persist `pages_visited` from `coverage.pages_seen`, and stop short-circuiting non-accessible crawls before D3 records `blocked`/`unavailable`/`error` evidence.
+1. **D1 Backend (`origin/feature/dev1-backend-core` — `backend/app/services/pipeline_factory.py` & `supabase_repository.py`):**
+   - Route `StoreExtractionResult` through `map_extraction_result_to_db(result)` instead of reading `extraction.to_dict()` directly (prevents mapping `NOT_OBSERVED` `platform_confidence=1.0` to `"high"`, preserves `stores.platform_evidence`, avoids silent loss of blocked/unavailable crawl evidence before D3 runs, and supplies `pages_visited` from `coverage.pages_seen`).
+   - Add `platform_evidence` to D1 `StoreProfile` model and `SupabaseRepository.persist_profile()` / `get_job_status()`.
 2. **D1 / D4 Confidence Tier Threshold Alignment:**
-   - Reconcile D3 `confidence_to_tier()` (`>= 0.80` high, `>= 0.65` medium) with D1 `evidence_validator.py` thresholds (`0.50` / `0.85`).
+   - Reconcile D3 `confidence_to_tier()` (`>= 0.80` high, `>= 0.65` medium) with D4 `evidence_validator.py` thresholds (`0.60` medium / `0.85` high, imported by D1 `pipeline_factory.py`).
 3. **D1 / D4 Evidence Field & Category Contract Decisions:**
-   - Align `EvidenceRecord.field` keys (`store.name`, `store.about_text`, `has_email_popup`, `has_sms_optin`, `has_discount_offer`, `discount_text_sample`) against D4 `narrative_input.py` (`FIELD_POLICY`).
-   - Confirm whether `detected_technologies` omits or includes `ecommerce` (`include_ecommerce_in_technologies` flag on `map_extraction_result_to_db`) and standardize `"review"` vs `"reviews"` category naming across D1/D5.
+   - D4 `narrative_input.py` (`FIELD_POLICY`) already covers D3's Day 12 keys while intentionally excluding `store.about_text`, `discount_text_sample`, `promotion.discount_code`, `signup.popup`, and `product.*`.
+   - Confirm whether `detected_technologies` omits or includes `ecommerce` (`StoreExtractionResult.detected_technologies` includes `ecommerce`, whereas `map_extraction_result_to_db()` excludes it unless `include_ecommerce_in_technologies=True`) and standardize `"review"` vs `"reviews"` category naming across D1/D5.
    - Confirm whether `has_email_popup` retains all observed email signup forms (`email_popup_semantics: "all_email_signup_forms"`) or restricts to modal popups (`signup.popup`).

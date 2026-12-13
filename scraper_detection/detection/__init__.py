@@ -97,4 +97,3 @@ __all__ = [
     "deduplicate_observations",
     "build_normalized_technology_profile",
 ]
-

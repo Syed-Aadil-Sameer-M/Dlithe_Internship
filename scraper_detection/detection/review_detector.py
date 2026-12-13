@@ -17,18 +17,21 @@ Strictly adheres to the EvidenceRecord contract:
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from enum import Enum
 from typing import Any, Iterable, Sequence
 
 from bs4 import BeautifulSoup
 
+from scraper_detection._html_utils import (
+    get_record_field,
+    get_record_url,
+    has_accessible_capture,
+    matches_pattern,
+)
 from scraper_detection.detection._utils import (
-    extract_inline_js_text,
+    collect_dom_signals,
     extract_url_match_target,
-    is_disabled_attr_value,
 )
 from scraper_detection.schemas.evidence import (
     DetectedTechnologyRecord,
@@ -125,7 +128,7 @@ REVIEW_RULES: tuple[ReviewFingerprintRule, ...] = (
     # =========================================================================
     ReviewFingerprintRule(
         REVIEW_OKENDO, "script_url", "okendo_cdn_script",
-        r"(?:^|\.)cdn\.okendo\.io(?:/|$)",
+        r"(?:^|\.)cdn(?:-static)?\.okendo\.io(?:/|$)",
     ),
     ReviewFingerprintRule(
         REVIEW_OKENDO, "dom_element", "okendo_widget_class",
@@ -268,6 +271,8 @@ class ReviewAppDetector:
         source_url: str = "",
         observed_at: datetime | None = None,
         script_urls: Sequence[str] | None = None,
+        *,
+        _soup: BeautifulSoup | None = None,
     ) -> ReviewDetectionResult:
         """Detect review apps from HTML and script URLs."""
         if observed_at is None:
@@ -280,7 +285,7 @@ class ReviewAppDetector:
                     "No content or signals available for inspection",
                 )
 
-        soup = BeautifulSoup(html or "", "html.parser")
+        soup = _soup if _soup is not None else BeautifulSoup(html or "", "html.parser")
         matched = self._collect_matched_indicators(
             soup=soup,
             raw_html=html or "",
@@ -296,7 +301,12 @@ class ReviewAppDetector:
             raw_indicators=matched,
         )
 
-    def detect_from_crawl_record(self, record: Any) -> ReviewDetectionResult:
+    def detect_from_crawl_record(
+        self,
+        record: Any,
+        *,
+        _soup: BeautifulSoup | None = None,
+    ) -> ReviewDetectionResult:
         """Detect review apps from a D2 CrawlRecord object, dict, or duck-type."""
         now = datetime.now(timezone.utc)
         if record is None:
@@ -305,19 +315,9 @@ class ReviewAppDetector:
                 "No content or signals available for inspection",
             )
 
-        access_state = getattr(record, "access_state", None)
-        if access_state is None and isinstance(record, dict):
-            access_state = record.get("access_state")
-
-        source_url = getattr(record, "source_url", "") or getattr(record, "canonical_url", "")
-        if not source_url and isinstance(record, dict):
-            source_url = record.get("source_url") or record.get("canonical_url", "")
-
-        fetch_ts = getattr(record, "fetch_timestamp", None)
-        if fetch_ts is None and isinstance(record, dict):
-            fetch_ts = record.get("fetch_timestamp")
-
-        observed_at = parse_iso_timestamp(fetch_ts) or now
+        access_state = get_record_field(record, "access_state")
+        source_url = get_record_url(record)
+        observed_at = parse_iso_timestamp(get_record_field(record, "fetch_timestamp")) or now
 
         # Inaccessible / non-accessible records yield their preserved status
         inaccessible_status = map_access_state(access_state)
@@ -327,17 +327,29 @@ class ReviewAppDetector:
                 f"Page not accessible ({inaccessible_status.value})",
             )
 
-        html = getattr(record, "rendered_html", "") or (record.get("rendered_html", "") if isinstance(record, dict) else "")
-        script_urls = getattr(record, "script_urls", None) or (record.get("script_urls") if isinstance(record, dict) else None)
+        if not has_accessible_capture(record, include_scripts=True):
+            return self._build_status_result(
+                EvidenceStatus.UNAVAILABLE, source_url, observed_at,
+                "Accessible record lacked rendered HTML, visible text, and script URLs",
+            )
+
+        html = get_record_field(record, "rendered_html", "") or ""
+        script_urls = get_record_field(record, "script_urls")
 
         return self.detect_from_html(
             html=html,
             source_url=source_url,
             observed_at=observed_at,
             script_urls=script_urls,
+            _soup=_soup,
         )
 
-    def detect_from_crawl_records(self, records: Iterable[Any]) -> ReviewDetectionResult:
+    def detect_from_crawl_records(
+        self,
+        records: Iterable[Any],
+        *,
+        _soups: dict[int, BeautifulSoup] | None = None,
+    ) -> ReviewDetectionResult:
         """Aggregate review app indicators across multiple CrawlRecords (e.g. CrawlBundle)."""
         all_matched_indicators: list[ReviewFingerprintIndicator] = []
         best_source_url = ""
@@ -345,16 +357,15 @@ class ReviewAppDetector:
         now = datetime.now(timezone.utc)
         record_count = 0
         has_accessible = False
+        has_accessible_capture_any = False
         has_blocked = False
         has_unavailable = False
         has_error = False
 
         for rec in records:
             record_count += 1
-            access_state = getattr(rec, "access_state", None) or (rec.get("access_state") if isinstance(rec, dict) else None)
-            fetch_ts = getattr(rec, "fetch_timestamp", None) or (rec.get("fetch_timestamp") if isinstance(rec, dict) else None)
-
-            rec_dt = parse_iso_timestamp(fetch_ts)
+            access_state = get_record_field(rec, "access_state")
+            rec_dt = parse_iso_timestamp(get_record_field(rec, "fetch_timestamp"))
             if rec_dt is not None:
                 if earliest_time is None or rec_dt < earliest_time:
                     earliest_time = rec_dt
@@ -362,6 +373,8 @@ class ReviewAppDetector:
             inaccessible_status = map_access_state(access_state)
             if inaccessible_status is None:
                 has_accessible = True
+                if has_accessible_capture(rec, include_scripts=True):
+                    has_accessible_capture_any = True
             elif inaccessible_status == EvidenceStatus.BLOCKED:
                 has_blocked = True
             elif inaccessible_status == EvidenceStatus.UNAVAILABLE:
@@ -369,7 +382,8 @@ class ReviewAppDetector:
             elif inaccessible_status == EvidenceStatus.ERROR:
                 has_error = True
 
-            res = self.detect_from_crawl_record(rec)
+            rec_soup = _soups.get(id(rec)) if _soups is not None else None
+            res = self.detect_from_crawl_record(rec, _soup=rec_soup)
             if not best_source_url and res.evidence.source_url:
                 best_source_url = res.evidence.source_url
             if res.raw_indicators:
@@ -379,11 +393,11 @@ class ReviewAppDetector:
 
         effective_time = earliest_time if earliest_time is not None else now
 
-        # Priority when no records are accessible: Blocked > Unavailable > Error
-        if record_count > 0 and not has_accessible and not all_matched_indicators:
+        # Priority when no records had accessible usable content: Blocked > Unavailable > Error
+        if record_count > 0 and (not has_accessible or not has_accessible_capture_any) and not all_matched_indicators:
             aggregate_status = (
                 EvidenceStatus.BLOCKED if has_blocked
-                else EvidenceStatus.UNAVAILABLE if has_unavailable
+                else EvidenceStatus.UNAVAILABLE if (has_unavailable or has_accessible)
                 else EvidenceStatus.ERROR
             )
             return self._build_status_result(
@@ -444,34 +458,11 @@ class ReviewAppDetector:
         """Inspect HTML, scripts, attributes against review fingerprint rules."""
         matched: list[ReviewFingerprintIndicator] = []
 
-        # Script sources from DOM and extra passed scripts
-        script_srcs = [s["src"].strip() for s in soup.find_all("script", src=True) if s.get("src")]
-        if extra_script_urls:
-            script_srcs.extend(s.strip() for s in extra_script_urls if s and s.strip())
-
-        # Inline scripts (JavaScript only, comments stripped)
-        inline_blob = extract_inline_js_text(soup)
-
-        # DOM classes and IDs
-        dom_elements = [
-            f"id={el.get('id', '')} class={' '.join(el.get('class', [])) if isinstance(el.get('class'), list) else str(el.get('class', ''))}"
-            for el in soup.find_all(lambda tag: tag.get("class") or tag.get("id"))
-        ]
-
-        # DOM data attributes (ignore explicit false/disabled values)
-        dom_attrs: list[str] = []
-        for tag in soup.find_all(True):
-            for attr in tag.attrs:
-                if (
-                    attr.startswith("data-yotpo")
-                    or attr.startswith("data-oke")
-                    or attr.startswith("data-stamped")
-                    or attr.startswith("data-jdgm")
-                ):
-                    attr_val = tag.attrs[attr]
-                    if is_disabled_attr_value(attr_val):
-                        continue
-                    dom_attrs.append(f"{attr}={attr_val}")
+        script_srcs, _, inline_blob, dom_elements, dom_attrs = collect_dom_signals(
+            soup,
+            extra_script_urls=extra_script_urls,
+            attr_prefixes=("data-yotpo", "data-oke", "data-stamped", "data-jdgm"),
+        )
 
         def add_indicator(rule: ReviewFingerprintRule, val: str):
             matched.append(
@@ -702,11 +693,7 @@ class ReviewAppDetector:
     @staticmethod
     def _matches_pattern(text: str, pattern: str, is_regex: bool) -> bool:
         """Helper to match text using exact substring or regex case-insensitively."""
-        if not text:
-            return False
-        if is_regex:
-            return bool(re.search(pattern, text, flags=re.IGNORECASE))
-        return pattern.lower() in text.lower()
+        return matches_pattern(text, pattern, is_regex)
 
 
 def detect_review_apps(crawl_bundle: Any) -> ReviewDetectionResult:

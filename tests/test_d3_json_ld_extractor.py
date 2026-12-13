@@ -288,12 +288,13 @@ def test_product_group_with_variants():
 
 
 def test_malformed_json_ld_handling():
-    html = """
+    whitespace_block = "           "
+    html = f"""
     <html>
     <head>
         <!-- Malformed JSON block -->
         <script type="application/ld+json">
-        {
+        {{
             "name": "Corrupt JSON",
             "unquoted_key": incomplete,
         </script>
@@ -301,7 +302,7 @@ def test_malformed_json_ld_handling():
         <script type="application/ld+json"></script>
         <!-- Whitespace only block -->
         <script type="application/ld+json">
-           
+{whitespace_block}
         </script>
     </head>
     <body>No crash</body>

@@ -8,16 +8,22 @@ Strictly adheres to the EvidenceRecord contract and never invents or guesses fac
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from enum import Enum
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable
 from urllib.parse import urljoin, urlparse
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup
 
+from scraper_detection._html_utils import (
+    BLOCK_SEPARATOR_TAGS,
+    DEFAULT_NON_VISIBLE_TAGS,
+    extract_text_excluding_tags,
+    get_record_field,
+    get_record_url,
+    parse_json_ld_blocks,
+)
 from scraper_detection.schemas.evidence import (
     EvidenceMethod,
     EvidenceRecord,
@@ -177,6 +183,8 @@ class ContactSocialExtractor:
         html: str,
         source_url: str = "",
         observed_at: datetime | None = None,
+        *,
+        _soup: BeautifulSoup | None = None,
     ) -> ExtractedContactSocial:
         """Extract contact (email, phone) and social profiles from HTML string."""
         if observed_at is None:
@@ -185,7 +193,7 @@ class ContactSocialExtractor:
         if not html or not html.strip():
             return self._build_empty_result(source_url, observed_at)
 
-        soup = BeautifulSoup(html, "html.parser")
+        soup = _soup if _soup is not None else BeautifulSoup(html, "html.parser")
 
         # 1. Business Email Extraction
         email, email_method, email_conf = self._extract_business_email(soup)
@@ -264,48 +272,27 @@ class ContactSocialExtractor:
             internal_social_records=internal_social_records,
         )
 
-    def extract_from_crawl_record(self, record: Any) -> ExtractedContactSocial:
+    def extract_from_crawl_record(
+        self,
+        record: Any,
+        *,
+        _soup: BeautifulSoup | None = None,
+    ) -> ExtractedContactSocial:
         """Extract from a D2 CrawlRecord object, dict, or duck-type."""
         if record is None:
             return self._build_empty_result("", datetime.now(timezone.utc))
 
-        access_state = getattr(record, "access_state", None)
-        if access_state is None and isinstance(record, dict):
-            access_state = record.get("access_state")
-
-        access_state_str = (
-            access_state.value
-            if isinstance(access_state, Enum)
-            else str(access_state or "Accessible")
-        )
-
-        source_url = (
-            getattr(record, "source_url", "")
-            or getattr(record, "canonical_url", "")
-        )
-        if not source_url and isinstance(record, dict):
-            source_url = record.get("source_url") or record.get("canonical_url", "")
-
-        fetch_ts = getattr(record, "fetch_timestamp", None)
-        if fetch_ts is None and isinstance(record, dict):
-            fetch_ts = record.get("fetch_timestamp")
-
-        observed_at = parse_iso_timestamp(fetch_ts)
-        if observed_at is None:
-            observed_at = datetime.now(timezone.utc)
+        access_state = get_record_field(record, "access_state")
+        source_url = get_record_url(record)
+        observed_at = parse_iso_timestamp(get_record_field(record, "fetch_timestamp")) or datetime.now(timezone.utc)
 
         # Inaccessible / non-accessible records preserve their access status
         inaccessible_status = map_access_state(access_state)
         if inaccessible_status is not None:
             return self._build_status_result(inaccessible_status, source_url, observed_at)
 
-        html = getattr(record, "rendered_html", "")
-        if not html and isinstance(record, dict):
-            html = record.get("rendered_html", "")
-
-        visible_text = getattr(record, "visible_text", "")
-        if not visible_text and isinstance(record, dict):
-            visible_text = record.get("visible_text", "")
+        html = get_record_field(record, "rendered_html", "") or ""
+        visible_text = get_record_field(record, "visible_text", "") or ""
 
         # Day 18: Missing HTML and missing visible text on an Accessible record must not
         # become a false-negative NOT_OBSERVED; preserve UNAVAILABLE.
@@ -318,11 +305,14 @@ class ContactSocialExtractor:
             html=html,
             source_url=source_url,
             observed_at=observed_at,
+            _soup=_soup,
         )
 
     def extract_from_crawl_records(
         self,
         records: Iterable[Any],
+        *,
+        _soups: dict[int, BeautifulSoup] | None = None,
     ) -> ExtractedContactSocial:
         """Aggregate contact details and social links across multiple crawled pages."""
         combined_records: dict[str, EvidenceRecord] = {}
@@ -402,7 +392,8 @@ class ContactSocialExtractor:
             if not first_source_url and src:
                 first_source_url = src
 
-            extracted = self.extract_from_crawl_record(rec)
+            rec_soup = _soups.get(id(rec)) if _soups is not None else None
+            extracted = self.extract_from_crawl_record(rec, _soup=rec_soup)
             for fld in SUPPORTED_CONTACT_FIELDS:
                 # Update if current aggregated field is not found and page has evidence
                 if combined_records[fld].value is None and extracted.is_found(fld):
@@ -476,18 +467,26 @@ class ContactSocialExtractor:
             if self._is_valid_business_email(email_part):
                 return email_part, EvidenceMethod.DOM, 0.95
 
-        # 2. Prioritize footer and contact sections
+        # 2. Prioritize footer and contact sections (exclude script/style/svg)
         contact_containers = soup.find_all(
             attrs={"class": lambda c: c and any(w in c.lower() for w in ("contact", "footer", "support", "help"))}
         )
         for container in contact_containers:
-            text = container.get_text()
+            text = extract_text_excluding_tags(
+                container,
+                exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
+                block_tags=BLOCK_SEPARATOR_TAGS,
+            )
             candidates = self._find_emails_in_text(text)
             if candidates:
                 return candidates[0], EvidenceMethod.REGEX, 0.90
 
-        # 3. Scan whole visible page text
-        page_text = soup.get_text()
+        # 3. Scan whole visible page text (excluding script/style/svg)
+        page_text = extract_text_excluding_tags(
+            soup,
+            exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
+            block_tags=BLOCK_SEPARATOR_TAGS,
+        )
         candidates = self._find_emails_in_text(page_text)
         if candidates:
             return candidates[0], EvidenceMethod.REGEX, 0.85
@@ -572,18 +571,26 @@ class ContactSocialExtractor:
             if self._is_valid_phone(norm_phone):
                 return norm_phone, EvidenceMethod.DOM, 0.95
 
-        # 2. Prioritize footer and contact sections
+        # 2. Prioritize footer and contact sections (exclude script/style/svg, isolate blocks)
         contact_containers = soup.find_all(
             attrs={"class": lambda c: c and any(w in c.lower() for w in ("contact", "footer", "support", "help", "phone", "header"))}
         )
         for container in contact_containers:
-            text = container.get_text()
+            text = extract_text_excluding_tags(
+                container,
+                exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
+                block_tags=BLOCK_SEPARATOR_TAGS,
+            )
             candidates = self._find_phones_in_text(text)
             if candidates:
                 return candidates[0], EvidenceMethod.REGEX, 0.90
 
-        # 3. Scan whole visible page text
-        page_text = soup.get_text()
+        # 3. Scan whole visible page text (excluding script/style/svg, isolate blocks)
+        page_text = extract_text_excluding_tags(
+            soup,
+            exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
+            block_tags=BLOCK_SEPARATOR_TAGS,
+        )
         candidates = self._find_phones_in_text(page_text)
         if candidates:
             return candidates[0], EvidenceMethod.REGEX, 0.80
@@ -595,21 +602,21 @@ class ContactSocialExtractor:
         if not text:
             return []
 
-        # Common phone patterns:
+        # Common phone patterns (using horizontal whitespace [ \t] so separate lines/buttons never merge):
         # - Explicit prefix: Phone: ..., Call: ..., Tel: ...
         # - International: +1 (555) 123-4567, +91 98765 43210, +44 20 7946 0958
         # - US/Standard: 1-800-555-0199, (555) 123-4567, 555-123-4567
         # - Indian/local: +91-9876543210, 080-12345678, 1800 123 4567
         phone_patterns = (
             # Explicit prefix like Phone:, Tel:, Call our office:
-            r"(?i)(?:phone|tel|call|contact|toll[- ]?free|helpline|mobile|ph)[^0-9+()]{0,25}?([+]?[0-9\s().-]{7,25})",
+            r"(?i)(?:phone|tel|call|contact|toll[- ]?free|helpline|mobile|ph)[^0-9+()\n]{0,25}?([+]?[0-9 \t().-]{7,25})",
             # Standard international with plus
-            r"(?<!\w)(\+[0-9]{1,4}[\s.-]?\(?[0-9]{1,4}\)?[\s.-]?[0-9]{2,5}[\s.-]?[0-9]{3,5})",
+            r"(?<!\w)(\+[0-9]{1,4}[ \t.-]?\(?[0-9]{1,4}\)?[ \t.-]?[0-9]{2,5}[ \t.-]?[0-9]{3,5})",
             # Toll free 1-800 or 1800
             r"(?<!\w)(1[- ]?800[- ][0-9]{3}[- ][0-9]{4})\b",
-            r"(?<!\w)(1800[\s.-]?[0-9]{3}[\s.-]?[0-9]{3,4})\b",
-            # US with area code: (555) 123-4567 or 555-123-4567
-            r"(?<!\w)(\(?[2-9][0-9]{2}\)?[\s.-]?[0-9]{3}[\s.-]?[0-9]{4})\b",
+            r"(?<!\w)(1800[ \t.-]?[0-9]{3}[ \t.-]?[0-9]{3,4})\b",
+            # US with area code and phone punctuation (avoids unformatted digit lists like "256 512 1024")
+            r"(?<!\w)(\([2-9][0-9]{2}\)[ \t.-]?[0-9]{3}[ \t.-]?[0-9]{4}|[2-9][0-9]{2}[.-][0-9]{3}[.-][0-9]{4})\b",
         )
 
         candidates: list[str] = []
@@ -670,7 +677,9 @@ class ContactSocialExtractor:
 
         for a in soup.find_all("a", href=True):
             raw_href = a["href"].strip()
-            if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            if not raw_href or raw_href.lower().startswith(
+                ("#", "javascript:", "mailto:", "tel:", "data:", "vbscript:")
+            ):
                 continue
 
             resolved_url = self._resolve_social_url(raw_href, source_url)
@@ -784,17 +793,7 @@ class ContactSocialExtractor:
     ) -> tuple[str | None, EvidenceMethod, float]:
         """Conservatively extract an explicit public contact person name from JSON-LD or labeled DOM text."""
         # 1. JSON-LD ContactPoint / Person
-        for script in soup.find_all(
-            "script",
-            type=lambda t: t and "application/ld+json" in t.lower(),
-        ):
-            content = script.string or script.get_text()
-            if not content or not content.strip():
-                continue
-            try:
-                data = json.loads(content)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                continue
+        for data in parse_json_ld_blocks(soup):
             json_name = self._find_contact_name_in_json(data)
             if json_name:
                 return json_name, EvidenceMethod.JSON_LD, 0.90
@@ -806,9 +805,22 @@ class ContactSocialExtractor:
                 and any(w in (c if isinstance(c, str) else " ".join(c)).lower() for w in ("contact", "footer", "support", "help", "about", "team"))
             }
         )
-        search_texts = [el.get_text("\n", strip=True) for el in contact_containers]
+        search_texts = [
+            extract_text_excluding_tags(
+                el,
+                exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
+                block_tags=BLOCK_SEPARATOR_TAGS,
+            )
+            for el in contact_containers
+        ]
         if not search_texts:
-            search_texts = [soup.get_text("\n", strip=True)]
+            search_texts = [
+                extract_text_excluding_tags(
+                    soup,
+                    exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
+                    block_tags=BLOCK_SEPARATOR_TAGS,
+                )
+            ]
 
         label_pattern = re.compile(
             r"(?im)^[ \t]*(?:contact\s+(?:person|name)|attn|representative|founder|co-founder|owner)\s*[:\-]\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})[ \t]*$"

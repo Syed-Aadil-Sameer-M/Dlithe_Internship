@@ -6,15 +6,21 @@ Adheres strictly to the EvidenceRecord contract and never fabricates missing fie
 
 from __future__ import annotations
 
-import json
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Iterator, Sequence
-from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
+
+from scraper_detection._html_utils import (
+    get_record_field,
+    get_record_url,
+    parse_json_ld_blocks,
+    sanitize_http_url,
+)
 
 from scraper_detection.schemas.evidence import (
     EvidenceMethod,
@@ -85,6 +91,8 @@ class JSONLDProductExtractor:
         html: str,
         source_url: str = "",
         observed_at: datetime | None = None,
+        *,
+        _soup: BeautifulSoup | None = None,
     ) -> list[ExtractedProduct]:
         """Parse HTML, locate all application/ld+json scripts, and extract products."""
         self.last_parse_errors = []
@@ -94,28 +102,16 @@ class JSONLDProductExtractor:
         if observed_at is None:
             observed_at = datetime.now(timezone.utc)
 
-        soup = BeautifulSoup(html, "html.parser")
-        script_tags = soup.find_all(
-            "script",
-            type=lambda t: t and "application/ld+json" in t.lower(),
+        soup = _soup if _soup is not None else BeautifulSoup(html, "html.parser")
+        parsed_blocks = parse_json_ld_blocks(
+            soup,
+            stage="product_json_ld",
+            source_url=source_url,
+            parse_errors_out=self.last_parse_errors,
         )
 
         extracted_products: list[ExtractedProduct] = []
-
-        for script in script_tags:
-            content = script.string or script.get_text()
-            if not content or not content.strip():
-                continue
-
-            try:
-                parsed_json = json.loads(content)
-            except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                # Track parse error for coverage/Day 18 reporting without aborting DOM fallback
-                self.last_parse_errors.append(
-                    {"stage": "product_json_ld", "source_url": source_url, "error": str(exc)}
-                )
-                continue
-
+        for parsed_json in parsed_blocks:
             raw_entities = self._collect_entities(parsed_json)
             for entity in raw_entities:
                 for product_dict in self._unpack_product_candidates(entity):
@@ -133,17 +129,15 @@ class JSONLDProductExtractor:
         self,
         record: Any,
         allowed_page_types: Sequence[Any] | None = None,
+        *,
+        _soup: BeautifulSoup | None = None,
     ) -> list[ExtractedProduct]:
         """Extract products from a D2 CrawlRecord or dict.
 
         Inspects access_state, source_url/canonical_url, rendered_html,
         and fetch_timestamp without importing Playwright or browser classes.
         """
-        # 1. Check accessibility
-        access_state = getattr(record, "access_state", None)
-        if access_state is None and isinstance(record, dict):
-            access_state = record.get("access_state")
-
+        access_state = get_record_field(record, "access_state")
         access_state_str = (
             access_state.value
             if isinstance(access_state, Enum)
@@ -154,11 +148,7 @@ class JSONLDProductExtractor:
         if access_state_str.strip().lower() != "accessible":
             return []
 
-        # 2. Check page_type routing if restricted
-        page_type = getattr(record, "page_type", None)
-        if page_type is None and isinstance(record, dict):
-            page_type = record.get("page_type")
-
+        page_type = get_record_field(record, "page_type")
         page_type_str = (
             page_type.value
             if isinstance(page_type, Enum)
@@ -173,29 +163,15 @@ class JSONLDProductExtractor:
             if page_type_str.lower() not in allowed_set:
                 return []
 
-        # 3. Extract source URL and HTML
-        source_url = (
-            getattr(record, "source_url", "")
-            or getattr(record, "canonical_url", "")
-        )
-        if not source_url and isinstance(record, dict):
-            source_url = record.get("source_url") or record.get("canonical_url", "")
-
-        html = getattr(record, "rendered_html", "")
-        if not html and isinstance(record, dict):
-            html = record.get("rendered_html", "")
-
-        # 4. Extract timestamp if present
-        fetch_ts = getattr(record, "fetch_timestamp", None)
-        if fetch_ts is None and isinstance(record, dict):
-            fetch_ts = record.get("fetch_timestamp")
-
-        observed_at: datetime | None = parse_iso_timestamp(fetch_ts)
+        source_url = get_record_url(record)
+        html = get_record_field(record, "rendered_html", "") or ""
+        observed_at: datetime | None = parse_iso_timestamp(get_record_field(record, "fetch_timestamp"))
 
         return self.extract_from_html(
             html=html,
             source_url=source_url,
             observed_at=observed_at,
+            _soup=_soup,
         )
 
     def _deduplicate_products(
@@ -348,7 +324,7 @@ class JSONLDProductExtractor:
 
         # In case url is in offers and not on top-level
         if not url and offer_info.get("url"):
-            url = offer_info["url"]
+            url = sanitize_http_url(offer_info["url"], source_url)
 
         # Only proceed if there is at least some minimal product evidence (title, url, or price)
         if not (title or url or offer_info.get("price") is not None):
@@ -404,17 +380,11 @@ class JSONLDProductExtractor:
         return None
 
     def _extract_url(self, data: dict[str, Any], source_url: str) -> str | None:
-        """Extract and normalize URL, joining with source_url if relative."""
+        """Extract and normalize URL, resolving safely against source_url."""
         raw_url = data.get("url") or data.get("@id")
         if isinstance(raw_url, dict) and "@id" in raw_url:
             raw_url = raw_url["@id"]
-        if isinstance(raw_url, str):
-            cleaned = raw_url.strip()
-            if cleaned and not cleaned.startswith(("_:", "#")):
-                if source_url and not cleaned.startswith(("http://", "https://")):
-                    return urljoin(source_url, cleaned)
-                return cleaned
-        return None
+        return sanitize_http_url(raw_url, source_url)
 
     def _extract_offer_details(self, offers: Any) -> dict[str, Any]:
         """Extract price, currency, availability, and discount/original prices from Offer(s)."""
@@ -507,19 +477,32 @@ class JSONLDProductExtractor:
 
     def _parse_numeric(self, val: Any) -> float | None:
         """Parse float/int/string to float deterministically without guessing."""
-        if val is None or val == "":
+        if val is None or val == "" or isinstance(val, bool):
             return None
         if isinstance(val, (int, float)):
-            return float(val)
+            fval = float(val)
+            return fval if math.isfinite(fval) else None
         if isinstance(val, str):
-            cleaned = val.strip().replace(",", "")
-            # Extract standard floating number sequence
-            match = re.search(r"\d+(?:\.\d+)?", cleaned)
-            if match:
-                try:
-                    return float(match.group(0))
-                except (ValueError, OverflowError):
-                    return None
+            match = re.search(r"\d+(?:[.,]\d+)*", val.strip())
+            if not match:
+                return None
+            num_str = match.group(0)
+            if "." in num_str and "," in num_str:
+                if num_str.rfind(",") > num_str.rfind("."):
+                    num_str = num_str.replace(".", "").replace(",", ".")
+                else:
+                    num_str = num_str.replace(",", "")
+            elif "," in num_str:
+                parts = num_str.split(",")
+                if len(parts) == 2 and len(parts[1]) == 2:
+                    num_str = f"{parts[0]}.{parts[1]}"
+                else:
+                    num_str = num_str.replace(",", "")
+            try:
+                fval = float(num_str)
+                return fval if math.isfinite(fval) else None
+            except (ValueError, OverflowError):
+                return None
         return None
 
 

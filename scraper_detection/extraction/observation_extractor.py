@@ -106,7 +106,7 @@ DISCOUNT_OFFER_REGEX = re.compile(
 
 # Negation phrases that invalidate nearby discount / promo claims
 DISCOUNT_NEGATION_REGEX = re.compile(
-    r"\b(?:no|not|without|never|don't|do\s+not)\s+(?:offer\w*\s+|have\s+|run\s+|provide\s+)?(?:any\s+)?(?:discounts?(?!\s*codes?\b)|promo(?:tion)?s?(?!\s*codes?\b)|offers?)\b",
+    r"\b(?:no|not|without|never|don't|do\s+not)\s+(?:offer\w*\s+|have\s+|run\s+|provide\s+|include\s+)?(?:any\s+)?(?:discounts?(?!\s*codes?\b)|promo(?:tion)?s?(?!\s*codes?\b)|offers?|free\s+shipping)\b",
     re.I,
 )
 
@@ -467,7 +467,12 @@ class ObservationExtractor:
 
         return ExtractedObservations(records=records_map, internal_records=internal_map, scope=scope)
 
-    def extract_from_crawl_record(self, record: Any) -> ExtractedObservations:
+    def extract_from_crawl_record(
+        self,
+        record: Any,
+        *,
+        _soup: BeautifulSoup | None = None,
+    ) -> ExtractedObservations:
         """Extract observations from a D2 CrawlRecord object, dict, or duck-type."""
         now = datetime.now(timezone.utc)
         if record is None:
@@ -535,7 +540,7 @@ class ObservationExtractor:
             return res_unavail
 
         # Available visible page evidence where appropriate
-        visible_evidence = self._extract_visible_page_evidence(record, obs_meta)
+        visible_evidence = self._extract_visible_page_evidence(record, obs_meta, _soup=_soup)
 
         res = self.extract_from_observation_metadata(
             observation_metadata=obs_meta,
@@ -559,6 +564,8 @@ class ObservationExtractor:
         self,
         records: Iterable[Any],
         manifest: Any = None,
+        *,
+        _soups: dict[int, BeautifulSoup] | None = None,
     ) -> ExtractedObservations:
         """Aggregate observations across multiple CrawlRecords preserving positive evidence & scope."""
         now = datetime.now(timezone.utc)
@@ -608,7 +615,8 @@ class ObservationExtractor:
             inaccessible_status = map_access_state(access_state)
             if inaccessible_status is None:
                 has_accessible = True
-                ext_res = self.extract_from_crawl_record(rec)
+                rec_soup = _soups.get(id(rec)) if _soups is not None else None
+                ext_res = self.extract_from_crawl_record(rec, _soup=rec_soup)
                 # Distinguish missing capture (all records UNAVAILABLE) from real observations
                 if all(r.status == EvidenceStatus.UNAVAILABLE for r in ext_res.records.values()):
                     has_unavailable = True
@@ -871,7 +879,13 @@ class ObservationExtractor:
                 texts.extend(str(item).strip() for item in val if str(item).strip())
         return texts
 
-    def _extract_visible_page_evidence(self, record: Any, obs_meta: Any) -> list[str]:
+    def _extract_visible_page_evidence(
+        self,
+        record: Any,
+        obs_meta: Any,
+        *,
+        _soup: BeautifulSoup | None = None,
+    ) -> list[str]:
         """Extract visible promotional/discount evidence from CrawlRecord when appropriate."""
         snippets: list[str] = []
 
@@ -895,19 +909,18 @@ class ObservationExtractor:
         # 1. Inspect explicit popup / modal / announcement-banner elements in rendered_html
         if isinstance(rendered_html, str) and rendered_html.strip():
             try:
-                soup = BeautifulSoup(rendered_html, "html.parser")
-                for sel in POPUP_BANNER_SELECTORS:
-                    for el in soup.select(sel):
-                        attrs_text = " ".join([
-                            str(el.get("id") or ""),
-                            " ".join(el.get("class") or []) if isinstance(el.get("class"), list) else str(el.get("class") or ""),
-                            str(el.get("aria-label") or ""),
-                        ]).lower()
-                        if any(ck in attrs_text for ck in ("cookie", "consent", "gdpr")):
-                            continue
-                        txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
-                        if txt and txt not in snippets:
-                            snippets.append(txt)
+                soup = _soup if _soup is not None else BeautifulSoup(rendered_html, "html.parser")
+                for el in soup.select(", ".join(POPUP_BANNER_SELECTORS)):
+                    attrs_text = " ".join([
+                        str(el.get("id") or ""),
+                        " ".join(el.get("class") or []) if isinstance(el.get("class"), list) else str(el.get("class") or ""),
+                        str(el.get("aria-label") or ""),
+                    ]).lower()
+                    if any(ck in attrs_text for ck in ("cookie", "consent", "gdpr")):
+                        continue
+                    txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+                    if txt and txt not in snippets:
+                        snippets.append(txt)
             except Exception:
                 pass
 

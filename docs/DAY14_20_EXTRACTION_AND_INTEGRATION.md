@@ -1,8 +1,8 @@
 # Developer 3 (D3) Days 14–20 Extraction, Status Semantics & Integration Guide
 
-**Branch:** `feature/dev3-scraper-detection`  
-**Target Production Database:** PostgreSQL with Supabase (`origin/feature/dev1-backend-core`)  
-**Scope:** Deterministic scraping, store profile extraction, technology detection, and D1/D4 alignment.
+- **Branch:** `feature/dev3-scraper-detection`
+- **Target Production Database:** PostgreSQL with Supabase (`origin/feature/dev1-backend-core`)
+- **Scope:** Deterministic scraping, store profile extraction, technology detection, and D1/D4 alignment.
 
 ---
 
@@ -52,7 +52,7 @@
 | `EvidenceStatus.BLOCKED` | `"blocked"` | WAF / CAPTCHA / HTTP 401 / 403 / 429 challenge prevented page capture. Preserved separately from `"not_observed"` and `"unavailable"`. |
 | `EvidenceStatus.ERROR` | `"error"` | Crawl error or structured-data/JSON-LD parse failure preventing extraction (e.g., broken product JSON-LD with zero recovered products). |
 
-- Empty/missing `rendered_html` + empty `visible_text` on an `Accessible` `CrawlRecord` yields `UNAVAILABLE` (not `NOT_OBSERVED`).
+- Empty/missing `rendered_html` + empty `visible_text` (and empty `script_urls` / `observed_form_actions` for detectors) on an `Accessible` `CrawlRecord` yields `UNAVAILABLE` (not `NOT_OBSERVED`) across all extractors and technology detectors.
 - Broken JSON-LD with zero recovered products yields `ERROR` on catalog statistics and appends to `coverage.parse_errors`.
 
 ### Day 19 — Coverage & Quality Instrumentation (`scraper_detection/pipeline.py`)
@@ -78,6 +78,6 @@
 
 ## 2. Remaining D1 / D4 / D5 Integration Dependencies (Non-D3 Files)
 
-1. **D1 `backend/app/services/pipeline_factory.py`:** Must call `map_extraction_result_to_db(result)` instead of reading `result.store`/`result.statistics` directly, persist `platform_evidence` (`stores.platform_evidence`) and `stores.platform`, avoid short-circuiting non-accessible crawls before D3 records `blocked`/`unavailable`/`error` evidence, and persist `pages_visited` from `coverage.pages_seen` (or D2 record count).
-2. **D1/D4 Confidence threshold alignment:** Align `0.65` medium-tier boundary (`confidence_to_tier` in `evidence.py` vs D1 `evidence_validator.py` `0.50` / `0.85` thresholds) via shared team contract decision.
-3. **D1/D4 Field & Category naming alignment:** Confirm `EvidenceRecord.field` keys against D4 `narrative_input.py` (`FIELD_POLICY`), `ecommerce` exclusion vs inclusion in `detected_technologies`, and `review` vs `reviews` category literal across D1/D5.
+1. **D1 `backend/app/services/pipeline_factory.py` & `supabase_repository.py`:** Must call `map_extraction_result_to_db(result)` instead of reading `result.to_dict()` directly (currently `pipeline_factory.py` passes `platform_confidence=1.0` from `NOT_OBSERVED` through `to_confidence_bucket()` -> `"high"` instead of `"low"`, drops `stores.platform_evidence`, ignores `coverage.pages_seen` for `pages_visited`, and short-circuits non-accessible crawls before D3 records `blocked`/`unavailable`/`error` evidence).
+2. **D1 / D4 Confidence threshold alignment:** Align D3 `confidence_to_tier()` (`0.65` medium / `0.80` high in `schemas/evidence.py`) with D4 `evidence_validator.py` thresholds (`0.60` medium / `0.85` high, which D1 imports in `pipeline_factory.py`; `0.80` `Found` values currently map to `"high"` in D3 vs `"medium"` in D4/D1).
+3. **D1 / D4 Field & Category naming alignment:** Confirm `detected_technologies` `ecommerce` inclusion vs exclusion (`StoreExtractionResult.detected_technologies` includes `ecommerce`, whereas `map_extraction_result_to_db()` omits it unless `include_ecommerce_in_technologies=True`), `review` vs `reviews` category literal across D1/D5, and whether `has_email_popup` keeps all observed email signup forms (`email_popup_semantics: "all_email_signup_forms"`) or modal-only popups (`signup.popup`). Note: D4 `narrative_input.py` (`FIELD_POLICY`) already covers D3's Day 12 keys while intentionally excluding `store.about_text`, `discount_text_sample`, `promotion.discount_code`, `signup.popup`, and `product.*`.

@@ -1,8 +1,8 @@
 # Developer 3 — Day 15: Country & Category Evidence Rules
 
-**Branch:** `feature/dev3-scraper-detection`  
-**Module:** `scraper_detection/extraction/store_extractor.py`  
-**Test Suites:** `tests/test_d3_day15_country_category_evidence.py`, `tests/test_d3_day15_20_refinements.py`, `tests/test_d3_day11_statistics_basics.py`
+- **Branch:** `feature/dev3-scraper-detection`
+- **Module:** `scraper_detection/extraction/store_extractor.py`
+- **Test Suites:** `tests/test_d3_day15_country_category_evidence.py`, `tests/test_d3_day15_20_refinements.py`, `tests/test_d3_day11_statistics_basics.py`
 
 ---
 
