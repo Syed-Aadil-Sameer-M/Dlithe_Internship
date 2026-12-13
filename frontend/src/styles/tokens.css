@@ -1,0 +1,188 @@
+/* DEV5 Design Tokens - Commercial SaaS Dual Theme System (Burgundy + Sage Brand) */
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* Canonical Palette Reference */
+  --palette-warm-cream: #FAF6ED;
+  --palette-soft-ivory: #FFFDF8;
+  --palette-sage-green: #6B7C59;
+  --palette-deep-olive: #414B38;
+  --palette-deep-burgundy: #851D3B;
+  --palette-dark-burgundy: #65142D;
+  --palette-dusty-rose: #D9B6AE;
+  --palette-champagne-beige: #E8D8C5;
+  --palette-dark-charcoal: #262521;
+
+  /* Primary Brand & Interactive Colors */
+  --color-primary: #851D3B;          /* Deep Burgundy */
+  --color-primary-hover: #65142D;    /* Dark Burgundy */
+  --color-primary-text: #851D3B;     /* Deep Burgundy */
+  --color-on-primary: #FFFDF8;       /* Soft Ivory */
+  --color-primary-soft: rgba(133, 29, 59, 0.08);
+
+  /* Secondary Buttons & Accents */
+  --color-secondary: #6B7C59;        /* Sage Green */
+  --color-secondary-hover: #546345;  /* Deep Sage */
+  --color-on-secondary: #FFFDF8;     /* Soft Ivory */
+
+  /* Highlights & Badges */
+  --color-accent: #6B7C59;           /* Sage Green */
+  --color-accent-soft: rgba(107, 124, 89, 0.12);
+
+  /* Surfaces & Backgrounds */
+  --color-bg: #FAF6ED;               /* Warm Ivory application background */
+  --color-surface: #FFFDF8;          /* Cream-white cards & panels */
+  --color-surface-muted: #F5EFE4;    /* Subtle recessed ivory for nested items & table headers */
+  --color-header-bg: #FFFDF8;        /* Cream-white header background */
+  --color-header-border: #E8D8C5;    /* Champagne Beige header border */
+
+  /* Sidebar - Deep Burgundy in Light Mode */
+  --color-sidebar-bg: #501124;       /* Deep Burgundy Sidebar */
+  --color-sidebar-text: #FFFDF8;     /* Soft Ivory text */
+  --color-sidebar-text-muted: #D9B6AE; /* Dusty Rose / Muted */
+  --color-sidebar-active-bg: #741933; /* Rich Burgundy active navigation item */
+  --color-sidebar-active-text: #FFFDF8;
+  --color-sidebar-hover-bg: rgba(255, 253, 248, 0.10);
+  --color-sidebar-border: rgba(217, 182, 174, 0.22);
+  --color-sidebar-separator: rgba(217, 182, 174, 0.22);
+
+  /* Typography & Borders */
+  --color-border: #E8D8C5;           /* Subtle Champagne Beige borders */
+  --color-border-strong: #707F5E;    /* Sage Green */
+  --color-text: #262521;             /* Charcoal main text */
+  --color-text-secondary: #48463F;   /* Deep charcoal secondary text */
+  --color-text-muted: #737066;       /* Muted charcoal text */
+  --color-overlay: rgba(38, 37, 33, 0.6);
+  --color-focus: #851D3B;            /* Deep Burgundy focus ring */
+
+  /* Status Colors */
+  --color-success: #526143;          /* Sage Green */
+  --color-success-bg: rgba(107, 124, 89, 0.14);
+  --color-success-border: #6B7C59;
+
+  --color-warning: #851D3B;          /* Burgundy Warning */
+  --color-warning-accent: #D9B6AE;   /* Dusty Rose */
+  --color-warning-bg: rgba(217, 182, 174, 0.32);
+  --color-warning-border: #D9B6AE;
+
+  --color-error: #65142D;            /* Dark Burgundy */
+  --color-error-bg: rgba(101, 20, 45, 0.10);
+  --color-error-border: #851D3B;
+
+  --color-info-bg: rgba(232, 216, 197, 0.40);
+  --color-info-border: #E8D8C5;
+
+  --gradient-intro: linear-gradient(135deg, rgba(232, 216, 197, 0.50) 0%, rgba(217, 182, 174, 0.25) 100%);
+
+  /* Typography - Compact SaaS scale */
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --text-xs: 0.6875rem; /* 11px */
+  --text-sm: 0.8125rem; /* 13px */
+  --text-md: 0.875rem;  /* 14px */
+  --text-lg: 1.0625rem; /* 17px */
+  --text-xl: 1.1875rem; /* 19px */
+  --text-2xl: 1.375rem; /* 22px */
+  --text-3xl: 1.625rem; /* 26px */
+  --line-height-body: 1.45;
+  --line-height-tight: 1.2;
+
+  /* Compact Spacing (4px / 8px grid) */
+  --space-half: 0.25rem; /* 4px */
+  --space-1: 0.5rem;    /* 8px */
+  --space-2: 0.75rem;   /* 12px */
+  --space-3: 1rem;      /* 16px */
+  --space-4: 1.25rem;   /* 20px */
+  --space-5: 1.5rem;    /* 24px */
+  --space-6: 2rem;      /* 32px */
+
+  /* Compact Shape and depth */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-full: 999px;
+  --shadow-sm: 0 1px 3px rgba(38, 37, 33, 0.05);
+  --shadow-md: 0 4px 10px rgba(38, 37, 33, 0.08);
+  --shadow-lg: 0 12px 28px rgba(38, 37, 33, 0.14);
+
+  /* Layout */
+  --sidebar-width: 216px;
+  --sidebar-rail: 58px;
+  --header-height: 50px;
+  --content-max: 1200px;
+
+  /* Motion */
+  --duration: 180ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Primary Brand & Interactive Colors */
+  --color-primary: #9E2849;          /* Refined Burgundy for Dark Surfaces */
+  --color-primary-hover: #B53357;    /* Vibrant Burgundy hover */
+  --color-primary-text: #E58AA0;     /* Soft Rose-Burgundy for readable text links */
+  --color-on-primary: #FFFDF8;       /* Soft Ivory */
+  --color-primary-soft: rgba(158, 40, 73, 0.18);
+
+  /* Secondary Buttons & Accents - Soft Sage Green */
+  --color-secondary: #8B9B76;        /* Soft Sage Green */
+  --color-secondary-hover: #9EAF88;  /* Lighter Sage */
+  --color-on-secondary: #161318;     /* Dark Charcoal for high-contrast on secondary button */
+
+  /* Highlights & Accents */
+  --color-accent: #8B9B76;           /* Soft Sage Green */
+  --color-accent-soft: rgba(139, 155, 118, 0.18);
+
+  /* Surfaces & Backgrounds - Sophisticated Charcoal/Plum */
+  --color-bg: #161318;               /* Sophisticated charcoal/plum background */
+  --color-surface: #221D25;          /* Lighter charcoal/plum card & panel surfaces */
+  --color-surface-muted: #1B171F;    /* Subtle recessed surface for tables & nested items */
+  --color-header-bg: #1E1922;        /* Header background */
+  --color-header-border: #322A37;    /* Subtle, visible border */
+
+  /* Sidebar - Muted Burgundy */
+  --color-sidebar-bg: #22111A;       /* Muted Burgundy Sidebar */
+  --color-sidebar-text: #FAF6ED;     /* Warm Ivory text */
+  --color-sidebar-text-muted: #BBAFB7; /* Soft taupe-plum */
+  --color-sidebar-active-bg: #4B1728; /* Selected navigation item */
+  --color-sidebar-active-text: #FFFDF8;
+  --color-sidebar-hover-bg: rgba(255, 253, 248, 0.08);
+  --color-sidebar-border: #361C2B;
+  --color-sidebar-separator: rgba(232, 216, 197, 0.12);
+
+  /* Typography & Subtle Borders */
+  --color-border: #322A37;           /* Subtle, visible border */
+  --color-border-strong: #4B3F52;    /* Stronger border */
+  --color-text: #FAF6ED;             /* Warm Ivory primary text */
+  --color-text-secondary: #D4CBC0;   /* Cream secondary text */
+  --color-text-muted: #9E958A;       /* Muted cream text */
+  --color-overlay: rgba(10, 8, 12, 0.75);
+  --color-focus: #E2B5AC;            /* High-visibility Dusty Rose focus ring */
+
+  /* Status Colors */
+  --color-success: #9FB388;          /* Soft Sage Green */
+  --color-success-bg: rgba(159, 179, 136, 0.16);
+  --color-success-border: rgba(159, 179, 136, 0.35);
+
+  --color-warning: #E2B5AC;          /* Soft Dusty Rose */
+  --color-warning-accent: #E2B5AC;
+  --color-warning-bg: rgba(226, 181, 172, 0.16);
+  --color-warning-border: rgba(226, 181, 172, 0.35);
+
+  --color-error: #E8788E;            /* Soft Crimson */
+  --color-error-bg: rgba(180, 45, 75, 0.20);
+  --color-error-border: rgba(232, 120, 142, 0.40);
+
+  --color-info-bg: rgba(197, 188, 178, 0.12);
+  --color-info-border: rgba(197, 188, 178, 0.24);
+
+  --gradient-intro: linear-gradient(135deg, rgba(50, 24, 38, 0.45) 0%, rgba(34, 29, 37, 0.85) 100%);
+
+  /* Shadows */
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.40);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.50);
+  --shadow-lg: 0 12px 30px rgba(0, 0, 0, 0.65);
+}
