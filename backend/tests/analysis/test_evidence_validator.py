@@ -239,3 +239,44 @@ def test_every_output_record_satisfies_the_shared_contract():
 def test_async_entry_point_matches_orchestrator_slot():
     result = asyncio.run(validate_evidence([d3()]))
     assert result.records[0].status == "found"
+
+
+# --- Found + Low confidence is treated as Unverified (Confidence Rubric, section 4) ---
+@pytest.mark.parametrize("number", [0.59, 0.55, 0.30, 0.0])
+def test_found_with_low_confidence_is_treated_as_unverified(number):
+    record, issues = one(d3(confidence=number))
+    assert record.status == "unverified" and record.confidence == "low"
+    assert record.value == "Example Product"  # evidence is kept, only the status changes
+    assert "Low confidence" in record.evidence_note
+    assert [i.code for i in issues] == ["low_confidence_found"] and issues[0].severity == "downgraded"
+
+
+@pytest.mark.parametrize("number,tier", [(0.60, "medium"), (0.84, "medium"), (0.85, "high"), (1.0, "high")])
+def test_found_at_or_above_the_medium_cutoff_stays_found(number, tier):
+    record, issues = one(d3(confidence=number))
+    assert record.status == "found" and record.confidence == tier and issues == []
+
+
+def test_found_with_the_word_low_is_also_treated_as_unverified():
+    record, issues = one(_loose(d3(), confidence="low"))
+    assert record.status == "unverified" and issues[0].code == "low_confidence_found"
+
+
+def test_low_confidence_note_is_appended_to_an_existing_note():
+    record, _ = one(_loose(d3(confidence=0.4), evidence_note="From JSON-LD."))
+    assert record.evidence_note == "From JSON-LD. Low confidence; treated as unverified."
+
+
+@pytest.mark.parametrize("status", [D3Status.BLOCKED, D3Status.UNAVAILABLE, D3Status.NOT_OBSERVED])
+def test_confidence_never_changes_a_non_found_status(status):
+    record, issues = one(d3(status=status, value=None, confidence=0.2))
+    assert record.status == status.value.lower().replace(" ", "_")
+    assert all(i.code != "low_confidence_found" for i in issues)
+
+
+def test_the_shared_boundary_table_for_all_modules():
+    """The cut-offs D1, D3 and D4 must agree on. D3's confidence_to_tier() should
+    pass the same table."""
+    table = {1.0: "high", 0.85: "high", 0.8499: "medium", 0.60: "medium", 0.5999: "low", 0.0: "low"}
+    for number, tier in table.items():
+        assert to_confidence_bucket(number) == tier

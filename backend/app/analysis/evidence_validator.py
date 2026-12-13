@@ -34,8 +34,8 @@ from app.models.api import EvidenceRecord
 # Note: confidence is a heuristic, not a calibrated probability, and non-"found"
 # records (blocked, not observed, ...) can carry a high number. Always check the
 # status before using confidence for scoring.
-# TODO(team): D1's database adapter (0.80 / 0.50) and D3's confidence_to_tier()
-# (0.80 / 0.65) still use different cut-offs. One shared function is needed.
+# D1's pipeline calls to_confidence_bucket() below, so D1 and D4 share this scale.
+# D3's confidence_to_tier() (0.80 / 0.65) must be aligned to these cut-offs (D3 agreed).
 HIGH_CONFIDENCE_MIN = 0.85
 MEDIUM_CONFIDENCE_MIN = 0.60
 
@@ -252,6 +252,21 @@ def _validate_one(raw: Any, issues: list[ValidationIssue]) -> EvidenceRecord | N
             return _error_record(
                 key, "Upstream reported 'found' but lacked: " + ", ".join(problems) + "."
             )
+
+    if status == "found" and confidence == "low":
+        # A weak "found" must not be scored as confirmed (Confidence Rubric, section 4).
+        issues.append(
+            ValidationIssue(
+                key,
+                "low_confidence_found",
+                "downgraded",
+                f"Found evidence has low confidence (below {MEDIUM_CONFIDENCE_MIN}); "
+                "treated as unverified.",
+            )
+        )
+        status = "unverified"
+        extra = "Low confidence; treated as unverified."
+        note = _truncate(f"{note} {extra}" if note else extra)
 
     if status == "unverified" and value is not None and missing:
         issues.append(
