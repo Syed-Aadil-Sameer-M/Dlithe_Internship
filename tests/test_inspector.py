@@ -1,10 +1,96 @@
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
 from browser_automation.factory import BrowserFactory
-from browser_automation.inspector import inspect_page_dom
+from browser_automation.inspector import _is_visible, inspect_page_dom
 from browser_automation.bundle import TriState
 
 
 class DynamicDomInspectorTests(unittest.IsolatedAsyncioTestCase):
+
+    async def test_visibility_evaluation_failure_is_unknown(self):
+        element = Mock()
+        element.is_visible = AsyncMock(
+            side_effect=RuntimeError("visibility unavailable")
+        )
+
+        self.assertIsNone(await _is_visible(element))
+
+    async def test_visibility_errors_preserve_unknown_observation_states(self):
+        factory = BrowserFactory()
+        async with factory:
+            await factory.create_context()
+            page = await factory.create_page()
+            await page.set_content(
+                """
+                <html><body>
+                    <form action="/newsletter" aria-label="Newsletter signup">
+                        <input type="email" name="email">
+                        <input type="tel" name="phone">
+                    </form>
+                    <div role="dialog" aria-label="Special offer">Offer</div>
+                    <div id="cookie-notice">Cookie information</div>
+                </body></html>
+                """
+            )
+
+            with patch(
+                "browser_automation.inspector._is_visible",
+                new=AsyncMock(return_value=None),
+            ):
+                metadata, _ = await inspect_page_dom(
+                    page, max_scroll_attempts=0
+                )
+
+        self.assertEqual(metadata.newsletter_form, TriState.UNKNOWN)
+        self.assertEqual(metadata.email_input, TriState.UNKNOWN)
+        self.assertEqual(metadata.phone_input, TriState.UNKNOWN)
+        self.assertEqual(metadata.dialog_modal, TriState.UNKNOWN)
+        self.assertEqual(metadata.promotional_popup, TriState.UNKNOWN)
+        self.assertEqual(metadata.cookie_banner, TriState.UNKNOWN)
+
+    async def test_mixed_visibility_evidence_preserves_observations_and_form_actions(self):
+        factory = BrowserFactory()
+        async with factory:
+            await factory.create_context()
+            page = await factory.create_page()
+            await page.set_content(
+                """
+                <html><body>
+                    <form action="/subscribe">
+                        <input id="email-visible" type="email">
+                        <input id="email-visibility-error" type="email">
+                    </form>
+                    <form action="/contact">
+                        <input type="text" name="message">
+                    </form>
+                    <form action="/hidden" style="display: none">
+                        <input type="email" name="hidden-email">
+                    </form>
+                </body></html>
+                """
+            )
+            element = await page.query_selector("#email-visibility-error")
+            element_type = type(element)
+            original_is_visible = element_type.is_visible
+
+            async def fail_one_visibility_check(handle):
+                if await handle.get_attribute("id") == "email-visibility-error":
+                    raise RuntimeError("visibility evaluation failed")
+                return await original_is_visible(handle)
+
+            with patch.object(
+                element_type, "is_visible", new=fail_one_visibility_check
+            ):
+                metadata, _ = await inspect_page_dom(
+                    page, max_scroll_attempts=0
+                )
+
+        self.assertEqual(metadata.email_input, TriState.OBSERVED)
+        self.assertEqual(metadata.newsletter_form, TriState.OBSERVED)
+        self.assertEqual(
+            metadata.observed_form_actions, ["/contact", "/subscribe"]
+        )
 
     async def test_inspect_page_dom_newsletter_and_inputs(self):
         factory = BrowserFactory()

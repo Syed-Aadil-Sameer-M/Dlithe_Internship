@@ -105,6 +105,20 @@ class AccessClassificationTests(unittest.TestCase):
         self.assertEqual(state, AccessState.UNAVAILABLE)
         self.assertIn("500", reason)
 
+    def test_server_errors_with_bot_challenge_are_blocked(self):
+        challenge_html = (
+            "<html><body><div class='cf-turnstile'></div>"
+            "<p>Verify you are human</p></body></html>"
+        )
+        for status in (500, 502, 503, 599):
+            with self.subTest(status=status):
+                state, _ = classify_access_state(
+                    http_status=status,
+                    rendered_html=challenge_html,
+                    visible_text="Verify you are human",
+                )
+                self.assertEqual(state, AccessState.BLOCKED)
+
 
 if __name__ == "__main__":
     unittest.main()

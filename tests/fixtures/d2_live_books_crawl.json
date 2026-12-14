@@ -1,0 +1,56 @@
+{
+  "base_url": "https://books.toscrape.com/",
+  "crawler_user_agent": "DLitheEcommerceBot/1.0 (+https://github.com/dlithe/ecommerce-research)",
+  "manifest": {
+    "base_url": "https://books.toscrape.com/",
+    "crawl_end_time": "2026-12-12T19:22:13.333335+00:00",
+    "crawl_start_time": "2026-12-12T19:21:56.010775+00:00",
+    "discovered_urls": [
+      "https://books.toscrape.com/"
+    ],
+    "failed_urls": [
+      {
+        "error": "Page.goto: Timeout 15000ms exceeded.\nCall log:\n  - navigating to \"https://books.toscrape.com/\", waiting until \"domcontentloaded\"\n",
+        "url": "https://books.toscrape.com/"
+      }
+    ],
+    "selected_urls": [
+      "https://books.toscrape.com/"
+    ],
+    "skipped_urls": [],
+    "total_discovered": 1
+  },
+  "records": [
+    {
+      "access_reason": "Navigation or render timed out: Page.goto: Timeout 15000ms exceeded.\nCall log:\n  - navigating to \"https://books.toscrape.com/\", waiting until \"domcontentloaded\"\n",
+      "access_state": "Unavailable",
+      "canonical_url": "https://books.toscrape.com/",
+      "content_type": null,
+      "error_message": "Page.goto: Timeout 15000ms exceeded.\nCall log:\n  - navigating to \"https://books.toscrape.com/\", waiting until \"domcontentloaded\"\n",
+      "fetch_timestamp": "2026-12-12T19:21:58.112979+00:00",
+      "http_status": null,
+      "observation_metadata": {
+        "cookie_banner": "unknown",
+        "dialog_modal": "unknown",
+        "email_input": "unknown",
+        "extra_signals": {
+          "crawl_error": "Page.goto: Timeout 15000ms exceeded.\nCall log:\n  - navigating to \"https://books.toscrape.com/\", waiting until \"domcontentloaded\"\n"
+        },
+        "newsletter_form": "unknown",
+        "observed_form_actions": [],
+        "observed_input_labels": [],
+        "phone_input": "unknown",
+        "promotional_popup": "unknown"
+      },
+      "page_type": "homepage",
+      "provisional_redirect_chain": [
+        "https://books.toscrape.com/"
+      ],
+      "provisional_response_headers": {},
+      "rendered_html": "",
+      "script_urls": [],
+      "source_url": "https://books.toscrape.com/",
+      "visible_text": ""
+    }
+  ]
+}

@@ -1,0 +1,90 @@
+{
+  "base_url": "https://fixtures.invalid",
+  "crawler_user_agent": "",
+  "manifest": null,
+  "records": [
+    {
+      "access_reason": "",
+      "access_state": "Accessible",
+      "canonical_url": "https://fixtures.invalid/newsletter",
+      "content_type": "text/html",
+      "error_message": null,
+      "fetch_timestamp": "2026-12-01T10:00:00+00:00",
+      "http_status": 200,
+      "observation_metadata": {
+        "cookie_banner": "not_observed",
+        "dialog_modal": "not_observed",
+        "email_input": "observed",
+        "extra_signals": {},
+        "newsletter_form": "observed",
+        "observed_form_actions": [],
+        "observed_input_labels": [],
+        "phone_input": "not_observed",
+        "promotional_popup": "not_observed"
+      },
+      "page_type": "homepage",
+      "provisional_redirect_chain": [],
+      "provisional_response_headers": {},
+      "rendered_html": "<html><body>FIXTURE: newsletter form observed</body></html>",
+      "script_urls": [],
+      "source_url": "https://fixtures.invalid/newsletter",
+      "visible_text": "FIXTURE: newsletter form observed"
+    },
+    {
+      "access_reason": "",
+      "access_state": "Accessible",
+      "canonical_url": "https://fixtures.invalid/catalog",
+      "content_type": "text/html",
+      "error_message": null,
+      "fetch_timestamp": "2026-12-01T10:00:01+00:00",
+      "http_status": 200,
+      "observation_metadata": {
+        "cookie_banner": "not_observed",
+        "dialog_modal": "not_observed",
+        "email_input": "not_observed",
+        "extra_signals": {},
+        "newsletter_form": "not_observed",
+        "observed_form_actions": [],
+        "observed_input_labels": [],
+        "phone_input": "not_observed",
+        "promotional_popup": "not_observed"
+      },
+      "page_type": "collection",
+      "provisional_redirect_chain": [],
+      "provisional_response_headers": {},
+      "rendered_html": "<html><body>FIXTURE: newsletter form not observed</body></html>",
+      "script_urls": [],
+      "source_url": "https://fixtures.invalid/catalog",
+      "visible_text": "FIXTURE: newsletter form not observed"
+    },
+    {
+      "access_reason": "",
+      "access_state": "Blocked",
+      "canonical_url": "https://fixtures.invalid/blocked",
+      "content_type": "text/html",
+      "error_message": null,
+      "fetch_timestamp": "2026-12-01T10:00:02+00:00",
+      "http_status": 403,
+      "observation_metadata": {
+        "cookie_banner": "unknown",
+        "dialog_modal": "unknown",
+        "email_input": "unknown",
+        "extra_signals": {
+          "fixture": "synthetic blocked-before-inspection"
+        },
+        "newsletter_form": "unknown",
+        "observed_form_actions": [],
+        "observed_input_labels": [],
+        "phone_input": "unknown",
+        "promotional_popup": "unknown"
+      },
+      "page_type": "other",
+      "provisional_redirect_chain": [],
+      "provisional_response_headers": {},
+      "rendered_html": "",
+      "script_urls": [],
+      "source_url": "https://fixtures.invalid/blocked",
+      "visible_text": ""
+    }
+  ]
+}

@@ -57,14 +57,15 @@ def classify_access_state(
             return AccessState.BLOCKED, "HTTP Rate Limited (Status 429)"
         if http_status in (404, 410):
             return AccessState.UNAVAILABLE, f"Page not found (HTTP {http_status})"
-        if http_status >= 500:
-            return AccessState.UNAVAILABLE, f"Server error response (HTTP {http_status})"
 
     # Content checks for Bot Wall / CAPTCHA
     combined_content = f"{visible_text} {rendered_html[:10000]}"
     for pattern in CAPTCHA_PATTERNS:
         if pattern.search(combined_content):
             return AccessState.BLOCKED, f"Bot protection or CAPTCHA detected matching pattern '{pattern.pattern}'"
+
+    if http_status is not None and http_status >= 500:
+        return AccessState.UNAVAILABLE, f"Server error response (HTTP {http_status})"
 
     # Login requirement checks
     if any(p.search(final_url) for p in LOGIN_PATTERNS):

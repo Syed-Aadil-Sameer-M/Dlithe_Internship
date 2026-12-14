@@ -187,6 +187,7 @@ Disallow: /admin/
         self.assertFalse(guard_allowed_hosts.validate_url("https://other.com").is_safe)
 
     def test_polite_delay_and_timeout_config(self):
+        self.assertEqual(CrawlPolicy().max_response_size_bytes, 5 * 1024 * 1024)
         policy = CrawlPolicy(
             polite_delay_seconds=2.5,
             page_timeout_seconds=45.0,
@@ -233,6 +234,16 @@ Disallow: /admin/
             CrawlPolicy(page_timeout_seconds=-5.0)
         with self.assertRaises(ValueError):
             CrawlPolicy(max_total_duration_seconds=0)
+        for duration in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0.0,
+            -1.0,
+        ):
+            with self.subTest(max_total_duration_seconds=duration):
+                with self.assertRaises(ValueError):
+                    CrawlPolicy(max_total_duration_seconds=duration)
         with self.assertRaises(ValueError):
             CrawlPolicy(post_load_settle_seconds=-0.1)
         with self.assertRaises(ValueError):
@@ -241,6 +252,17 @@ Disallow: /admin/
             CrawlPolicy(max_redirects=-1)
         with self.assertRaises(ValueError):
             CrawlPolicy(max_response_size_bytes=500)
+        for invalid_limit in (
+            0,
+            -1,
+            1024.0,
+            True,
+            float("inf"),
+            100 * 1024 * 1024 + 1,
+        ):
+            with self.subTest(max_response_size_bytes=invalid_limit):
+                with self.assertRaises(ValueError):
+                    CrawlPolicy(max_response_size_bytes=invalid_limit)
 
         # Scroll attempts clamped to 2
         p = CrawlPolicy(max_scroll_attempts=5)

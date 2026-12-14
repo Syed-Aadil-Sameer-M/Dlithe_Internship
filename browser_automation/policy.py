@@ -69,20 +69,18 @@ def get_origin(url: str) -> str:
 
 def parse_retry_after(
     value: str | None,
-    max_delay_seconds: float,
     now: datetime | None = None,
 ) -> float | None:
-    """Parse Retry-After seconds or HTTP-date, clamped to the configured maximum."""
+    """Parse Retry-After seconds or HTTP-date without shortening the requested wait."""
     if not value:
         return None
 
     value = value.strip()
-    if value.isdecimal():
+    if value.isascii() and value.isdecimal():
         try:
-            seconds = int(value)
-        except ValueError:
-            return None
-        return min(seconds, max_delay_seconds)
+            return float(int(value))
+        except (ValueError, OverflowError):
+            return float("inf")
 
     try:
         retry_at = parsedate_to_datetime(value)
@@ -98,7 +96,7 @@ def parse_retry_after(
     delay = (retry_at - current_time).total_seconds()
     if delay < 0:
         return None
-    return min(delay, max_delay_seconds)
+    return delay
 
 
 @dataclass(frozen=True)
@@ -154,8 +152,14 @@ class CrawlPolicy:
             )
         if self.page_timeout_seconds <= 0:
             raise ValueError(f"page_timeout_seconds must be positive, got {self.page_timeout_seconds}")
-        if self.max_total_duration_seconds <= 0:
-            raise ValueError(f"max_total_duration_seconds must be positive, got {self.max_total_duration_seconds}")
+        if (
+            not isfinite(self.max_total_duration_seconds)
+            or self.max_total_duration_seconds <= 0
+        ):
+            raise ValueError(
+                "max_total_duration_seconds must be finite and positive, "
+                f"got {self.max_total_duration_seconds}"
+            )
         if not isfinite(self.post_load_settle_seconds) or self.post_load_settle_seconds < 0:
             raise ValueError(
                 f"post_load_settle_seconds must be finite and non-negative, got {self.post_load_settle_seconds}"
@@ -166,8 +170,19 @@ class CrawlPolicy:
             raise ValueError(f"max_pages must be at least 1, got {self.max_pages}")
         if self.max_redirects < 0:
             raise ValueError(f"max_redirects must be non-negative, got {self.max_redirects}")
-        if self.max_response_size_bytes < 1024:
-            raise ValueError(f"max_response_size_bytes must be at least 1024 bytes, got {self.max_response_size_bytes}")
+        if (
+            isinstance(self.max_response_size_bytes, bool)
+            or not isinstance(self.max_response_size_bytes, int)
+        ):
+            raise ValueError(
+                "max_response_size_bytes must be an integer, "
+                f"got {self.max_response_size_bytes!r}"
+            )
+        if not 1024 <= self.max_response_size_bytes <= 100 * 1024 * 1024:
+            raise ValueError(
+                "max_response_size_bytes must be between 1024 and "
+                f"{100 * 1024 * 1024} bytes, got {self.max_response_size_bytes}"
+            )
         if self.max_scroll_attempts < 0:
             raise ValueError(f"max_scroll_attempts must be non-negative, got {self.max_scroll_attempts}")
         if self.max_scroll_attempts > 2:
