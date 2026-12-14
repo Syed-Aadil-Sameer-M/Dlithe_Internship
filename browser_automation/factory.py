@@ -74,6 +74,7 @@ class BrowserFactory:
             },
             "locale": self.context_config.locale,
             "ignore_https_errors": self.context_config.ignore_https_errors,
+            "service_workers": "block",
         }
         if self.context_config.user_agent:
             context_kwargs["user_agent"] = self.context_config.user_agent

@@ -96,18 +96,21 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         now = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
         retry_date = format_datetime(now + timedelta(seconds=12), usegmt=True)
 
-        self.assertEqual(parse_retry_after("5", 30.0, now), 5.0)
-        self.assertEqual(parse_retry_after(retry_date, 30.0, now), 12.0)
-        self.assertIsNone(parse_retry_after("-2", 30.0, now))
-        self.assertIsNone(parse_retry_after("not-a-date", 30.0, now))
+        self.assertEqual(parse_retry_after("5", now), 5.0)
+        self.assertEqual(parse_retry_after(retry_date, now), 12.0)
+        self.assertIsNone(parse_retry_after("-2", now))
+        self.assertIsNone(parse_retry_after("not-a-date", now))
         self.assertIsNone(
             parse_retry_after(
                 format_datetime(now - timedelta(seconds=1), usegmt=True),
-                30.0,
                 now,
             )
         )
-        self.assertEqual(parse_retry_after("999999", 4.0, now), 4.0)
+        self.assertEqual(parse_retry_after("999999", now), 999999.0)
+        self.assertEqual(
+            parse_retry_after("9" * 5000, now),
+            float("inf"),
+        )
 
     async def test_429_retry_after_seconds_and_http_date_are_honored(self):
         for header, expected, max_delay in (
@@ -145,18 +148,46 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     pacer.pause.call_args.args[1], expected, delta=1.0
                 )
 
-    async def test_invalid_and_large_retry_after_use_bounded_delays(self):
+    async def test_invalid_retry_after_uses_backoff(self):
+        with patch("browser_automation.crawler.random.uniform", return_value=0.75):
+            for value in ("bad", "-2"):
+                with self.subTest(retry_after=value):
+                    _, requests, pacer = await self._crawl_status_sequence(
+                        [429, 200],
+                        headers=[{"retry-after": value}, {}],
+                    )
+                    self.assertEqual(len(requests), 2)
+                    self.assertEqual(pacer.pause.call_args.args[1], 0.75)
+
+    async def test_missing_retry_after_uses_exponential_backoff(self):
         with patch("browser_automation.crawler.random.uniform", return_value=0.75):
             _, requests, pacer = await self._crawl_status_sequence(
-                [429, 200],
-                headers=[{"retry-after": "bad"}, {}],
+                [503, 200],
             )
+
         self.assertEqual(len(requests), 2)
         self.assertEqual(pacer.pause.call_args.args[1], 0.75)
 
-        _, requests, pacer = await self._crawl_status_sequence(
+    async def test_retry_after_below_and_equal_to_delay_cap_is_honored(self):
+        for value in ("3", "4"):
+            with self.subTest(retry_after=value):
+                _, requests, pacer = await self._crawl_status_sequence(
+                    [429, 200],
+                    headers=[{"retry-after": value}, {}],
+                    policy=CrawlPolicy(
+                        respect_robots_txt=False,
+                        polite_delay_seconds=0.0,
+                        post_load_settle_seconds=0.0,
+                        max_retry_delay_seconds=4.0,
+                    ),
+                )
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(pacer.pause.call_args.args[1], float(value))
+
+    async def test_retry_after_above_delay_cap_skips_retry_and_preserves_response(self):
+        record, requests, pacer = await self._crawl_status_sequence(
             [429, 200],
-            headers=[{"retry-after": "999999"}, {}],
+            headers=[{"retry-after": "5"}, {}],
             policy=CrawlPolicy(
                 respect_robots_txt=False,
                 polite_delay_seconds=0.0,
@@ -164,8 +195,49 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 max_retry_delay_seconds=4.0,
             ),
         )
-        self.assertEqual(len(requests), 2)
-        self.assertEqual(pacer.pause.call_args.args[1], 4.0)
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(record.http_status, 429)
+        self.assertEqual(record.access_state, AccessState.BLOCKED)
+        pacer.pause.assert_not_called()
+
+    async def test_very_large_retry_after_never_reaches_origin_pacer(self):
+        huge_retry_after = "9" * 5000
+        record, requests, pacer = await self._crawl_status_sequence(
+            [429, 200],
+            headers=[{"retry-after": huge_retry_after}, {}],
+            policy=CrawlPolicy(
+                respect_robots_txt=False,
+                polite_delay_seconds=0.0,
+                post_load_settle_seconds=0.0,
+                max_retry_delay_seconds=4.0,
+            ),
+        )
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(record.http_status, 429)
+        self.assertEqual(record.access_state, AccessState.BLOCKED)
+        pacer.pause.assert_not_called()
+
+    async def test_http_date_retry_after_above_delay_cap_skips_retry(self):
+        retry_date = format_datetime(
+            datetime.now(timezone.utc) + timedelta(seconds=10), usegmt=True
+        )
+        record, requests, pacer = await self._crawl_status_sequence(
+            [503, 200],
+            headers=[{"retry-after": retry_date}, {}],
+            policy=CrawlPolicy(
+                respect_robots_txt=False,
+                polite_delay_seconds=0.0,
+                post_load_settle_seconds=0.0,
+                max_retry_delay_seconds=4.0,
+            ),
+        )
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(record.http_status, 503)
+        self.assertEqual(record.access_state, AccessState.UNAVAILABLE)
+        pacer.pause.assert_not_called()
 
     async def test_http_status_classification_is_not_masked_by_content_type(self):
         expected_states = {
@@ -294,7 +366,8 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(len(requests), 1)
         self.assertEqual(record.http_status, 429)
-        self.assertEqual(crawler._origin_pacer.pause.call_args.args[1], 60.0)
+        self.assertEqual(record.access_state, AccessState.BLOCKED)
+        crawler._origin_pacer.pause.assert_not_called()
 
     async def test_origin_pacing_isolated_and_deterministic(self):
         current_time = [0.0]
@@ -386,6 +459,82 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             crawler.last_diagnostics.to_dict()["pages"][-1]["access_reason"],
             contact.access_reason,
         )
+
+    async def test_oversized_retry_after_does_not_block_pages_or_next_crawl(self):
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(
+                respect_robots_txt=False,
+                polite_delay_seconds=0.0,
+                post_load_settle_seconds=0.0,
+                max_pages=3,
+                max_retry_delay_seconds=1.0,
+            ),
+            url_guard=MockTestGuard(),
+        )
+        request_counts = {}
+
+        async def store_handler(route):
+            path = urlparse(route.request.url).path
+            request_counts[path] = request_counts.get(path, 0) + 1
+            if path == "/":
+                body = (
+                    "<html><body><main>Store homepage</main>"
+                    '<a href="/contact">Contact</a>'
+                    '<a href="/about">About</a></body></html>'
+                )
+                await route.fulfill(
+                    status=200, content_type="text/html", body=body
+                )
+            elif path == "/contact":
+                await route.fulfill(
+                    status=429,
+                    content_type="text/html",
+                    headers={"retry-after": "9" * 100},
+                    body="<html><body>Too many requests</body></html>",
+                )
+            else:
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body="<html><body><main>Store page</main></body></html>",
+                )
+
+        create_page = crawler.factory.create_page
+
+        async def create_routed_page():
+            page = await create_page()
+            await page.route("https://example.com/*", store_handler)
+            return page
+
+        with patch.object(
+            crawler.factory, "create_page", side_effect=create_routed_page
+        ):
+            first_bundle = await crawler.crawl_site("https://example.com/")
+            second_bundle = await crawler.crawl_site(
+                "https://example.com/second-crawl"
+            )
+
+        retry_record = next(
+            record
+            for record in first_bundle.records
+            if record.source_url.endswith("/contact")
+        )
+        about_record = next(
+            record
+            for record in first_bundle.records
+            if record.source_url.endswith("/about")
+        )
+        self.assertEqual(retry_record.http_status, 429)
+        self.assertEqual(retry_record.access_state, AccessState.BLOCKED)
+        self.assertEqual(about_record.access_state, AccessState.ACCESSIBLE)
+        self.assertEqual(len(first_bundle.records), 3)
+        self.assertEqual(len(second_bundle.records), 1)
+        self.assertEqual(
+            second_bundle.records[0].access_state, AccessState.ACCESSIBLE
+        )
+        self.assertEqual(request_counts["/contact"], 1)
+        self.assertEqual(request_counts["/about"], 1)
+        self.assertEqual(request_counts["/second-crawl"], 1)
 
     def test_strict_content_type_parsing(self):
         """Regression test: verify strict media type validation."""
@@ -1047,6 +1196,121 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         # Main page renders content, image request to private IP was aborted by route handler
         self.assertEqual(record.access_state, AccessState.ACCESSIBLE)
+
+    async def test_service_worker_registration_cannot_start_worker_or_bypass_guard(self):
+        requests_received = []
+        worker_scripts_served = []
+
+        async def receive_local_request(reader, writer):
+            request_line = await reader.readline()
+            requests_received.append(request_line.decode("ascii", errors="replace"))
+            while await reader.readline() not in (b"\r\n", b"\n", b""):
+                pass
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Access-Control-Allow-Origin: https://example.com\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        local_server = await asyncio.start_server(
+            receive_local_request, "127.0.0.1", 0
+        )
+        protected_port = local_server.sockets[0].getsockname()[1]
+        protected_url = f"http://127.0.0.1:{protected_port}/from-service-worker"
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(
+                respect_robots_txt=False,
+                polite_delay_seconds=0.0,
+                post_load_settle_seconds=0.0,
+                max_scroll_attempts=0,
+            ),
+            url_guard=MockTestGuard(),
+        )
+
+        try:
+            async with crawler.factory:
+                context = await crawler.factory.create_context()
+                page = await crawler.factory.create_page()
+                service_workers = []
+                context.on(
+                    "serviceworker",
+                    lambda worker: service_workers.append(worker),
+                )
+
+                async def serve_test_origin(route):
+                    if urlparse(route.request.url).path == "/sw.js":
+                        worker_scripts_served.append(route.request.url)
+                        body = (
+                            "self.addEventListener('install', event => {"
+                            f"event.waitUntil(fetch('{protected_url}'));"
+                            "});"
+                        )
+                        await route.fulfill(
+                            status=200,
+                            content_type="application/javascript",
+                            body=body,
+                        )
+                        return
+
+                    body = """
+                    <html><body><main>Safe local test page</main>
+                    <script>
+                    window.swRegistrationAttempted = true;
+                    navigator.serviceWorker.register('/sw.js').then(
+                        () => { window.swRegistrationResult = 'registered'; },
+                        () => { window.swRegistrationResult = 'blocked'; }
+                    );
+                    </script></body></html>
+                    """
+                    await route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body=body,
+                    )
+
+                await page.route("https://example.com/**", serve_test_origin)
+                record, _ = await crawler._crawl_single_page(
+                    page=page,
+                    target_url="https://example.com/service-worker-test",
+                    page_type=PageType.HOMEPAGE,
+                    base_origin="https://example.com",
+                    total_deadline=time.monotonic() + 10.0,
+                )
+                await page.wait_for_function(
+                    "window.swRegistrationResult !== undefined"
+                )
+                registration_attempted = await page.evaluate(
+                    "window.swRegistrationAttempted"
+                )
+                registration_result = await page.evaluate(
+                    "window.swRegistrationResult"
+                )
+                registrations = await page.evaluate(
+                    """async () => {
+                        const entries = await navigator.serviceWorker.getRegistrations();
+                        return entries.map(entry => Boolean(
+                            entry.active || entry.installing || entry.waiting
+                        ));
+                    }"""
+                )
+                await asyncio.sleep(0.5)
+                active_workers = context.service_workers
+        finally:
+            local_server.close()
+            await local_server.wait_closed()
+
+        self.assertEqual(record.access_state, AccessState.ACCESSIBLE)
+        self.assertTrue(registration_attempted)
+        self.assertIn(registration_result, ("registered", "blocked"))
+        self.assertEqual(worker_scripts_served, [])
+        self.assertEqual(registrations, [])
+        self.assertEqual(service_workers, [])
+        self.assertEqual(active_workers, [])
+        self.assertEqual(requests_received, [])
 
     async def test_legitimate_cdn_subresource_allowed(self):
         """Regression test: verify legitimate cross-origin CDN subresource passes SSRF guard."""

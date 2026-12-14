@@ -38,12 +38,21 @@ OBSERVATION_FIELDS = (
 )
 
 
-async def _is_visible(element: Any) -> bool:
+async def _is_visible(element: Any) -> bool | None:
     """Check if an element is genuinely visible to the user."""
     try:
         return await element.is_visible()
-    except Exception:
-        return False
+    except Exception as e:
+        logger.debug("Could not determine element visibility: %s", e)
+        return None
+
+
+def _merge_visibility(state: TriState, visible: bool | None) -> TriState:
+    if visible is True:
+        return TriState.OBSERVED
+    if visible is None and state == TriState.NOT_OBSERVED:
+        return TriState.UNKNOWN
+    return state
 
 
 async def wait_for_dom_readiness(page: Page, timeout_ms: int = 1000) -> bool:
@@ -60,12 +69,12 @@ async def wait_for_dom_readiness(page: Page, timeout_ms: int = 1000) -> bool:
 
 async def _inspect_dynamic_signals(page: Page) -> ObservationMetadata:
     # State containers
-    has_email = False
-    has_phone = False
-    has_newsletter = False
-    has_dialog = False
-    has_popup = False
-    has_cookie = False
+    email_input = TriState.NOT_OBSERVED
+    phone_input = TriState.NOT_OBSERVED
+    newsletter_form = TriState.NOT_OBSERVED
+    dialog_modal = TriState.NOT_OBSERVED
+    promotional_popup = TriState.NOT_OBSERVED
+    cookie_banner = TriState.NOT_OBSERVED
 
     observed_labels: list[str] = []
     observed_actions: list[str] = []
@@ -74,7 +83,8 @@ async def _inspect_dynamic_signals(page: Page) -> ObservationMetadata:
         # 1. Email and Phone inputs: MUST be visible
         inputs = await page.query_selector_all("input")
         for inp in inputs:
-            if not await _is_visible(inp):
+            visibility = await _is_visible(inp)
+            if visibility is False:
                 continue
 
             inp_type = (await inp.get_attribute("type") or "text").lower()
@@ -88,22 +98,22 @@ async def _inspect_dynamic_signals(page: Page) -> ObservationMetadata:
 
             # Email check
             if inp_type == "email" or "email" in input_context:
-                has_email = True
+                email_input = _merge_visibility(email_input, visibility)
 
             # Phone check
             if inp_type == "tel" or PHONE_FIELD_KEYWORDS.search(input_context):
-                has_phone = True
+                phone_input = _merge_visibility(phone_input, visibility)
 
         # 2. Forms: Check visible forms with inputs for newsletter context
         forms = await page.query_selector_all("form")
         for form in forms:
-            if not await _is_visible(form):
+            visibility = await _is_visible(form)
+            if visibility is False:
                 continue
 
             action = await form.get_attribute("action")
-            if action:
+            if visibility is True and action:
                 observed_actions.append(action.strip())
-
             form_text = await form.inner_text()
             form_context = [form_text, action or ""]
             for attribute in ("aria-label", "name", "id", "class"):
@@ -112,20 +122,34 @@ async def _inspect_dynamic_signals(page: Page) -> ObservationMetadata:
                     form_context.append(value)
 
             if NEWSLETTER_FORM_KEYWORDS.search(" ".join(form_context)):
+                if visibility is None:
+                    newsletter_form = _merge_visibility(
+                        newsletter_form, visibility
+                    )
+                    continue
+
                 # Verify it has an input
                 form_inputs = await form.query_selector_all("input")
-                has_form_input = False
+                has_visible_input = False
+                has_unknown_input_visibility = False
                 for fi in form_inputs:
-                    if await _is_visible(fi):
-                        has_form_input = True
+                    input_visibility = await _is_visible(fi)
+                    if input_visibility is True:
+                        has_visible_input = True
                         break
-                if has_form_input:
-                    has_newsletter = True
+                    if input_visibility is None:
+                        has_unknown_input_visibility = True
+                if has_visible_input:
+                    newsletter_form = TriState.OBSERVED
+                elif has_unknown_input_visibility:
+                    newsletter_form = _merge_visibility(
+                        newsletter_form, None
+                    )
 
         # 3. Sample visible labels (read-only label text, NEVER reading entered input values)
         labels = await page.query_selector_all("label")
         for lbl in labels:
-            if not await _is_visible(lbl):
+            if await _is_visible(lbl) is not True:
                 continue
             text = (await lbl.inner_text()).strip()
             if text and text[:60] not in observed_labels:
@@ -138,45 +162,65 @@ async def _inspect_dynamic_signals(page: Page) -> ObservationMetadata:
             "dialog, [role='dialog'], [role='alertdialog'], [aria-modal='true']"
         )
         for dlg in dialog_elements:
-            if await _is_visible(dlg):
-                has_dialog = True
-                dlg_text = await dlg.inner_text()
-                dlg_label = await dlg.get_attribute("aria-label") or ""
-                if PROMOTION_KEYWORDS.search(f"{dlg_text} {dlg_label}"):
-                    has_popup = True
+            visibility = await _is_visible(dlg)
+            dialog_modal = _merge_visibility(dialog_modal, visibility)
+            if visibility is None:
+                promotional_popup = _merge_visibility(
+                    promotional_popup, None
+                )
+                continue
+            if visibility is False:
+                continue
+            dlg_text = await dlg.inner_text()
+            dlg_label = await dlg.get_attribute("aria-label") or ""
+            if PROMOTION_KEYWORDS.search(f"{dlg_text} {dlg_label}"):
+                promotional_popup = TriState.OBSERVED
         fallback_dialogs = await page.query_selector_all(".modal, .popup")
         for dlg in fallback_dialogs:
-            if await _is_visible(dlg):
-                if not has_dialog:
-                    has_dialog = True
-                dlg_text = await dlg.inner_text()
-                dlg_label = await dlg.get_attribute("aria-label") or ""
-                if PROMOTION_KEYWORDS.search(f"{dlg_text} {dlg_label}"):
-                    has_popup = True
+            visibility = await _is_visible(dlg)
+            dialog_modal = _merge_visibility(dialog_modal, visibility)
+            if visibility is None:
+                promotional_popup = _merge_visibility(
+                    promotional_popup, None
+                )
+                continue
+            if visibility is False:
+                continue
+            dlg_text = await dlg.inner_text()
+            dlg_label = await dlg.get_attribute("aria-label") or ""
+            if PROMOTION_KEYWORDS.search(f"{dlg_text} {dlg_label}"):
+                promotional_popup = TriState.OBSERVED
 
         # Semantic labels take precedence over fragile class and ID conventions.
         semantic_promos = await page.query_selector_all(
             "[aria-label*='discount' i], [aria-label*='offer' i], [aria-label*='promo' i]"
         )
         for pop in semantic_promos:
-            if await _is_visible(pop):
-                has_popup = True
+            visibility = await _is_visible(pop)
+            promotional_popup = _merge_visibility(
+                promotional_popup, visibility
+            )
+            if visibility is True:
                 break
-        if not has_popup:
+        if promotional_popup != TriState.OBSERVED:
             popup_elements = await page.query_selector_all(
                 ".popup, [class*='popup' i], [class*='promo' i], "
                 "[id*='popup' i], [id*='promo' i]"
             )
             for pop in popup_elements:
-                if await _is_visible(pop):
-                    has_popup = True
+                visibility = await _is_visible(pop)
+                promotional_popup = _merge_visibility(
+                    promotional_popup, visibility
+                )
+                if visibility is True:
                     break
 
         # 5. Cookie / Consent banner detection (DO NOT click accept/reject/dismiss)
         cookie_elements = await page.query_selector_all("[id*='cookie' i], [class*='cookie' i], [id*='consent' i], [class*='consent' i], [aria-label*='cookie' i], [aria-label*='consent' i]")
         for ce in cookie_elements:
-            if await _is_visible(ce):
-                has_cookie = True
+            visibility = await _is_visible(ce)
+            cookie_banner = _merge_visibility(cookie_banner, visibility)
+            if visibility is True:
                 break
 
     except Exception as e:
@@ -194,12 +238,12 @@ async def _inspect_dynamic_signals(page: Page) -> ObservationMetadata:
         )
 
     return ObservationMetadata(
-        newsletter_form=TriState.OBSERVED if has_newsletter else TriState.NOT_OBSERVED,
-        email_input=TriState.OBSERVED if has_email else TriState.NOT_OBSERVED,
-        phone_input=TriState.OBSERVED if has_phone else TriState.NOT_OBSERVED,
-        promotional_popup=TriState.OBSERVED if has_popup else TriState.NOT_OBSERVED,
-        dialog_modal=TriState.OBSERVED if has_dialog else TriState.NOT_OBSERVED,
-        cookie_banner=TriState.OBSERVED if has_cookie else TriState.NOT_OBSERVED,
+        newsletter_form=newsletter_form,
+        email_input=email_input,
+        phone_input=phone_input,
+        promotional_popup=promotional_popup,
+        dialog_modal=dialog_modal,
+        cookie_banner=cookie_banner,
         observed_form_actions=sorted(list(set(observed_actions)))[:10],
         observed_input_labels=observed_labels[:20],
         extra_signals={},

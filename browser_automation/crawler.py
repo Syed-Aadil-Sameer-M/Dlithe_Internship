@@ -187,13 +187,7 @@ class SafeCrawler:
         self._origin_pacer = _OriginPacer(self.policy.polite_delay_seconds)
         self.last_diagnostics: CrawlDiagnostics | None = None
 
-    def _retry_delay(self, retry_number: int, retry_after: str | None = None) -> float:
-        server_delay = parse_retry_after(
-            retry_after, self.policy.max_retry_delay_seconds
-        )
-        if server_delay is not None:
-            return server_delay
-
+    def _retry_delay(self, retry_number: int) -> float:
         exponent = min(max(0, retry_number - 1), 30)
         backoff_cap = min(
             self.policy.max_retry_delay_seconds,
@@ -650,12 +644,14 @@ class SafeCrawler:
                 if response is None or response.status not in RETRYABLE_HTTP_STATUSES:
                     break
 
-                retry_delay = self._retry_delay(
-                    retry_number + 1,
-                    response.headers.get("retry-after"),
+                server_retry_delay = parse_retry_after(
+                    response.headers.get("retry-after")
                 )
-                if response.status == 429:
-                    self._origin_pacer.pause(origin, retry_delay)
+                retry_delay = (
+                    server_retry_delay
+                    if server_retry_delay is not None
+                    else self._retry_delay(retry_number + 1)
+                )
 
                 # Never retry a challenge or explicit access-denied page, even if its
                 # HTTP status would otherwise be considered transient.
@@ -678,12 +674,23 @@ class SafeCrawler:
 
                 if retry_number >= self.policy.max_retries:
                     break
+                if (
+                    server_retry_delay is not None
+                    and retry_delay > self.policy.max_retry_delay_seconds
+                ):
+                    logger.info(
+                        "Skipping retry for %s because Retry-After (%.3fs) exceeds "
+                        "the permitted retry delay (%.3fs)",
+                        target_url,
+                        retry_delay,
+                        self.policy.max_retry_delay_seconds,
+                    )
+                    break
                 if retry_delay >= total_deadline - time.monotonic():
                     break
 
                 retry_number += 1
-                if response.status != 429:
-                    self._origin_pacer.pause(origin, retry_delay)
+                self._origin_pacer.pause(origin, retry_delay)
                 logger.info(
                     "Retrying %s after HTTP %s (retry %d/%d, delay %.3fs)",
                     target_url,
