@@ -1,0 +1,128 @@
+{
+  "base_url": "https://sites.toscrape.com/",
+  "crawler_user_agent": "DLitheEcommerceBot/1.0 (+https://github.com/dlithe/ecommerce-research)",
+  "manifest": {
+    "base_url": "https://sites.toscrape.com/",
+    "crawl_end_time": "2026-12-12T19:22:18.007158+00:00",
+    "crawl_start_time": "2026-12-12T19:22:13.335368+00:00",
+    "discovered_urls": [
+      "https://sites.toscrape.com/"
+    ],
+    "failed_urls": [],
+    "selected_urls": [
+      "https://sites.toscrape.com/"
+    ],
+    "skipped_urls": [
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://books.toscrape.com"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://books.toscrape.com"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://books.toscrape.com"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://quotes.toscrape.com/"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://quotes.toscrape.com"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://quotes.toscrape.com/"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://quotes.toscrape.com/scroll"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://quotes.toscrape.com/js"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://quotes.toscrape.com/js-delayed"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://quotes.toscrape.com/tableful"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://quotes.toscrape.com/login"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://quotes.toscrape.com/search.aspx"
+      },
+      {
+        "reason": "Cross-origin link disallowed by same-site policy",
+        "url": "http://quotes.toscrape.com/random"
+      }
+    ],
+    "total_discovered": 1
+  },
+  "records": [
+    {
+      "access_reason": "Page successfully rendered and publicly accessible",
+      "access_state": "Accessible",
+      "canonical_url": "https://sites.toscrape.com/",
+      "content_type": "text/html",
+      "error_message": null,
+      "fetch_timestamp": "2026-12-12T19:22:15.901762+00:00",
+      "http_status": 200,
+      "observation_metadata": {
+        "cookie_banner": "not_observed",
+        "dialog_modal": "not_observed",
+        "email_input": "not_observed",
+        "extra_signals": {
+          "page_readiness": {
+            "settle_wait_ms": 257,
+            "strategy": "domcontentloaded_bounded_settle"
+          },
+          "scroll_observation": {
+            "recheck_delay_ms": 250,
+            "rechecks_completed": 2,
+            "scroll_attempts": 2,
+            "signals": {
+              "cookie_banner": "not_observed_within_window",
+              "dialog_modal": "not_observed_within_window",
+              "email_input": "not_observed_within_window",
+              "newsletter_form": "not_observed_within_window",
+              "phone_input": "not_observed_within_window",
+              "promotional_popup": "not_observed_within_window"
+            },
+            "window_complete": true
+          }
+        },
+        "newsletter_form": "not_observed",
+        "observed_form_actions": [],
+        "observed_input_labels": [],
+        "phone_input": "not_observed",
+        "promotional_popup": "not_observed"
+      },
+      "page_type": "homepage",
+      "provisional_redirect_chain": [
+        "https://sites.toscrape.com/"
+      ],
+      "provisional_response_headers": {
+        "content-encoding": "br",
+        "content-type": "text/html",
+        "date": "Sat, 12 Dec 2026 19:22:16 GMT",
+        "etag": "W/\"63e40de9-f63\"",
+        "last-modified": "Wed, 08 Feb 2023 21:02:33 GMT",
+        "strict-transport-security": "max-age=0; includeSubDomains; preload"
+      },
+      "rendered_html": "<!DOCTYPE html><html lang=\"en\"><head>\n        <meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\">\n        <title>Scraping Sandbox</title>\n        <link href=\"./css/bootstrap.min.css\" rel=\"stylesheet\">\n        <link href=\"./css/main.css\" rel=\"stylesheet\">\n    </head>\n    <body>\n        <div class=\"container\">\n            <div class=\"row\">\n                <div class=\"col-md-1\"></div>\n                <div class=\"col-md-10 well\">\n                    <img class=\"logo\" src=\"img/zyte.png\" width=\"200px\">\n                    <h1 class=\"text-right\">Web Scraping Sandbox</h1>\n                </div>\n            </div>\n\n            <div class=\"row\">\n                <div class=\"col-md-1\"></div>\n                <div class=\"col-md-10\">\n                    <h2>Books</h2>\n                    <p>A <a href=\"http://books.toscrape.com\">fictional bookstore</a> that desperately wants to be scraped. It's a safe place for beginners learning web scraping and for developers validating their scraping technologies as well. Available at: <a href=\"http://books.toscrape.com\">books.toscrape.com</a></p>\n                    <div class=\"col-md-6\">\n                        <a href=\"http://books.toscrape.com\"><img src=\"./img/books.png\" class=\"img-thumbnail\"></a>\n                    </div>\n                    <div class=\"col-md-6\">\n                        <table class=\"table table-hover\">\n                            <tbody><tr><th colspan=\"2\">Details</th></tr>\n                            <tr><td>Amount of items </td><td>1000</td></tr>\n                            <tr><td>Pagination </td><td>\u2714</td></tr>\n                            <tr><td>Items per page </td><td>max 20</td></tr>\n                            <tr><td>Requires JavaScript </td><td>\u2718</td></tr>\n                        </tbody></table>\n                    </div>\n                </div>\n            </div>\n\n            <div class=\"row\">\n                <div class=\"col-md-1\"></div>\n                <div class=\"col-md-10\">\n                    <h2>Quotes</h2>\n                    <p><a href=\"http://quotes.toscrape.com/\">A website</a> that lists quotes from famous people. It has many endpoints showing the quotes in many different ways, each of them including new scraping challenges for you, as described below.</p>\n                    <div class=\"col-md-6\">\n                        <a href=\"http://quotes.toscrape.com\"><img src=\"./img/quotes.png\" class=\"img-thumbnail\"></a>\n                    </div>\n                    <div class=\"col-md-6\">\n                        <table class=\"table table-hover\">\n                            <tbody><tr><th colspan=\"2\">Endpoints</th></tr>\n                            <tr><td><a href=\"http://quotes.toscrape.com/\">Default</a></td><td>Microdata and pagination</td></tr>\n                            <tr><td><a href=\"http://quotes.toscrape.com/scroll\">Scroll</a> </td><td>infinite scrolling pagination</td></tr>\n                            <tr><td><a href=\"http://quotes.toscrape.com/js\">JavaScript</a> </td><td>JavaScript generated content</td></tr>\n                            <tr><td><a href=\"http://quotes.toscrape.com/js-delayed\">Delayed</a> </td><td>Same as JavaScript but with a delay (?delay=10000)</td></tr>\n                            <tr><td><a href=\"http://quotes.toscrape.com/tableful\">Tableful</a> </td><td>a table based messed-up layout</td></tr>\n                            <tr><td><a href=\"http://quotes.toscrape.com/login\">Login</a> </td><td>login with CSRF token (any user/passwd works)</td></tr>\n                            <tr><td><a href=\"http://quotes.toscrape.com/search.aspx\">ViewState</a> </td><td>an AJAX based filter form with ViewStates</td></tr>\n                            <tr><td><a href=\"http://quotes.toscrape.com/random\">Random</a> </td><td>a single random quote</td></tr>\n                        </tbody></table>\n                    </div>\n                </div>\n            </div>\n        </div>\n    \n\n</body></html>",
+      "script_urls": [],
+      "source_url": "https://sites.toscrape.com/",
+      "visible_text": "Web Scraping Sandbox\nBooks\n\nA fictional bookstore that desperately wants to be scraped. It's a safe place for beginners learning web scraping and for developers validating their scraping technologies as well. Available at: books.toscrape.com\n\nDetails\nAmount of items\t1000\nPagination\t\u2714\nItems per page\tmax 20\nRequires JavaScript\t\u2718\nQuotes\n\nA website that lists quotes from famous people. It has many endpoints showing the quotes in many different ways, each of them including new scraping challenges for you, as described below.\n\nEndpoints\nDefault\tMicrodata and pagination\nScroll\tinfinite scrolling pagination\nJavaScript\tJavaScript generated content\nDelayed\tSame as JavaScript but with a delay (?delay=10000)\nTableful\ta table based messed-up layout\nLogin\tlogin with CSRF token (any user/passwd works)\nViewState\tan AJAX based filter form with ViewStates\nRandom\ta single random quote"
+    }
+  ]
+}
