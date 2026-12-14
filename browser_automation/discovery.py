@@ -9,18 +9,18 @@ Selects:
 """
 
 import re
-from urllib.parse import urlparse, urljoin
+from dataclasses import dataclass
+from urllib.parse import unquote, urlparse, urljoin
 from browser_automation.bundle import PageType
 from browser_automation.policy import normalize_url, get_origin
 from browser_automation.logging import logger
 
 
 COLLECTION_PATTERNS = [
-    re.compile(r"/collections?/", re.I),
-    re.compile(r"/category/", re.I),
-    re.compile(r"/categories/", re.I),
-    re.compile(r"/shop/", re.I),
-    re.compile(r"/catalog/", re.I),
+    re.compile(r"/collections?(?:/|$)", re.I),
+    re.compile(r"/categor(?:y|ies)(?:/|$)", re.I),
+    re.compile(r"/shop(?:/|$)", re.I),
+    re.compile(r"/catalog(?:/|$)", re.I),
 ]
 
 PRODUCT_PATTERNS = [
@@ -43,6 +43,78 @@ CONTACT_PATTERNS = [
     re.compile(r"/support/?$", re.I),
     re.compile(r"/help/contact/?$", re.I),
 ]
+
+UTILITY_PATH_SEGMENTS = {
+    "about",
+    "contact",
+    "login",
+    "account",
+    "cart",
+    "checkout",
+    "search",
+    "blog",
+    "blogs",
+    "news",
+    "articles",
+    "journal",
+    "press",
+    "privacy",
+    "terms",
+    "legal",
+}
+
+COMPOUND_UTILITY_PATH_TOKENS = {
+    "account",
+    "login",
+    "cart",
+    "checkout",
+    "search",
+    "blog",
+    "blogs",
+    "news",
+    "articles",
+    "journal",
+    "terms",
+}
+
+
+@dataclass(frozen=True)
+class HomepageLinkEvidence:
+    """Context captured for a homepage link that may identify a category."""
+
+    href: str
+    anchor_text: str
+    in_primary_navigation: bool = False
+    in_category_navigation: bool = False
+    in_footer: bool = False
+
+
+def _is_generic_root_category_link(
+    url: str, evidence: HomepageLinkEvidence
+) -> bool:
+    if evidence.in_footer or not (
+        evidence.in_primary_navigation or evidence.in_category_navigation
+    ):
+        return False
+
+    path_segments = [
+        segment
+        for segment in unquote(urlparse(url).path).strip("/").split("/")
+        if segment
+    ]
+    if len(path_segments) != 1:
+        return False
+
+    segment = path_segments[0].casefold()
+    path_words = set(re.findall(r"[a-z0-9]+", segment))
+    if (
+        segment in UTILITY_PATH_SEGMENTS
+        or path_words.intersection(COMPOUND_UTILITY_PATH_TOKENS)
+    ):
+        return False
+
+    label_words = set(re.findall(r"[a-z0-9]+", evidence.anchor_text.casefold()))
+    return bool(path_words) and path_words.issubset(label_words)
 
 
 def classify_page_type(url: str, base_url: str) -> PageType:
@@ -78,6 +150,7 @@ def discover_and_select_pages(
     base_url: str,
     extracted_links: list[str],
     max_pages: int = 7,
+    homepage_link_evidence: list[HomepageLinkEvidence] | None = None,
 ) -> tuple[list[tuple[str, PageType]], list[str], list[dict[str, str]]]:
     """Deterministically filter and prioritize discovered links.
 
@@ -91,6 +164,18 @@ def discover_and_select_pages(
 
     discovered_all: set[str] = set()
     skipped: list[dict[str, str]] = []
+    generic_category_urls: set[str] = set()
+    for evidence in homepage_link_evidence or []:
+        if not evidence.href:
+            continue
+        try:
+            resolved = urljoin(base_url, evidence.href)
+            if get_origin(resolved) == base_origin:
+                normalized = normalize_url(resolved)
+                if _is_generic_root_category_link(normalized, evidence):
+                    generic_category_urls.add(normalized)
+        except (UnicodeError, ValueError):
+            continue
 
     categorized: dict[PageType, list[str]] = {
         PageType.HOMEPAGE: [homepage_norm],
@@ -130,6 +215,8 @@ def discover_and_select_pages(
             continue
 
         ptype = classify_page_type(norm, base_url)
+        if ptype == PageType.OTHER and norm in generic_category_urls:
+            ptype = PageType.COLLECTION
         if norm not in categorized[ptype]:
             categorized[ptype].append(norm)
 

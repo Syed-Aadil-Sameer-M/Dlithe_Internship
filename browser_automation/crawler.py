@@ -18,7 +18,11 @@ from browser_automation.bundle import (
     TriState,
 )
 from browser_automation.classifier import classify_access_state
-from browser_automation.discovery import discover_and_select_pages, classify_page_type
+from browser_automation.discovery import (
+    HomepageLinkEvidence,
+    discover_and_select_pages,
+    classify_page_type,
+)
 from browser_automation.exceptions import (
     PolicyViolationError,
     UrlGuardError,
@@ -361,12 +365,14 @@ class SafeCrawler:
                         failed_urls.append({"url": norm_base, "error": "Total crawl deadline expired before homepage navigation"})
                         return self._build_bundle(base_url, start_time, records, all_discovered, selected_urls_manifest, skipped_urls, failed_urls)
 
+                    homepage_link_evidence: list[HomepageLinkEvidence] = []
                     homepage_record, extracted_links = await self._crawl_single_page(
                         page=page,
                         target_url=norm_base,
                         page_type=PageType.HOMEPAGE,
                         base_origin=base_origin,
                         total_deadline=total_deadline,
+                        homepage_link_evidence=homepage_link_evidence,
                     )
                     records.append(homepage_record)
                     selected_urls_manifest.append(norm_base)
@@ -389,6 +395,7 @@ class SafeCrawler:
                         base_url=norm_base,
                         extracted_links=extracted_links,
                         max_pages=self.policy.max_pages,
+                        homepage_link_evidence=homepage_link_evidence,
                     )
                     diagnostics.discovery_duration_ms = max(0.0, (time.monotonic() - disc_start) * 1000)
                     for sk in skipped:
@@ -528,6 +535,7 @@ class SafeCrawler:
         page_type: PageType,
         base_origin: str,
         total_deadline: float,
+        homepage_link_evidence: list[HomepageLinkEvidence] | None = None,
     ) -> tuple[CrawlRecord, list[str]]:
         """Navigate to a single page with request interception, strict content-type and size validation."""
         fetch_time = datetime.now(timezone.utc).isoformat()
@@ -767,7 +775,71 @@ class SafeCrawler:
                         if href:
                             extracted_links.append(href)
                     except Exception:
-                        pass
+                        continue
+
+                    if homepage_link_evidence is not None:
+                        try:
+                            context = await link.evaluate(
+                                """anchor => {
+                                    const navigation = anchor.closest(
+                                        'nav, [role="navigation"]'
+                                    );
+                                    const footerElement = Boolean(
+                                        anchor.closest('footer, [role="contentinfo"]')
+                                    );
+                                    const navigationDescription = navigation
+                                        ? [
+                                            navigation.getAttribute("aria-label") || "",
+                                            navigation.getAttribute("title") || "",
+                                            navigation.id || "",
+                                            typeof navigation.className === "string"
+                                                ? navigation.className
+                                                : ""
+                                        ].join(" ")
+                                        : "";
+                                    const footer = footerElement ||
+                                        /\\bfooter\\b/i.test(navigationDescription);
+                                    return {
+                                        anchorText: (
+                                            anchor.innerText ||
+                                            anchor.getAttribute("aria-label") ||
+                                            anchor.getAttribute("title") ||
+                                            ""
+                                        ).trim(),
+                                        inPrimaryNavigation: !footer &&
+                                            Boolean(navigation) &&
+                                            (
+                                                Boolean(anchor.closest("header")) ||
+                                                /\\b(primary|main|global|site)\\b/i.test(
+                                                    navigationDescription
+                                                )
+                                            ),
+                                        inCategoryNavigation: !footer &&
+                                            Boolean(navigation) &&
+                                            /\\b(categor(?:y|ies)|collections?|shop|products?)\\b/i
+                                                .test(navigationDescription),
+                                        inFooter: footer
+                                    };
+                                }"""
+                            )
+                            homepage_link_evidence.append(
+                                HomepageLinkEvidence(
+                                    href=href,
+                                    anchor_text=context["anchorText"],
+                                    in_primary_navigation=context[
+                                        "inPrimaryNavigation"
+                                    ],
+                                    in_category_navigation=context[
+                                        "inCategoryNavigation"
+                                    ],
+                                    in_footer=context["inFooter"],
+                                )
+                            )
+                        except Exception as exc:
+                            logger.debug(
+                                "Could not capture homepage link evidence: %s",
+                                exc,
+                            )
 
                 # Dynamic DOM inspection wrapped with remaining time check
                 insp_start_mono = time.monotonic()

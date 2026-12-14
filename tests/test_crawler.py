@@ -559,6 +559,202 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bundle.manifest.failed_urls), 1)
         self.assertIn("Safety violation", bundle.manifest.failed_urls[0]["error"])
 
+    async def test_footer_category_links_are_not_selected(self):
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(
+                respect_robots_txt=False,
+                polite_delay_seconds=0.0,
+                post_load_settle_seconds=0.0,
+                max_pages=3,
+            ),
+            url_guard=MockTestGuard(),
+        )
+        requested_paths = []
+
+        async def homepage_handler(route):
+            path = urlparse(route.request.url).path
+            requested_paths.append(path)
+            if path == "/":
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body=(
+                        "<html><body><main>Store homepage</main>"
+                        "<footer><nav aria-label='Categories'>"
+                        "<a href='/footer-computers'>Computers</a>"
+                        "</nav></footer>"
+                        "<div role='contentinfo'><nav aria-label='Shop categories'>"
+                        "<a href='/footer-phones'>Phones</a>"
+                        "</nav></div></body></html>"
+                    ),
+                )
+            else:
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body="<html><body><main>Footer-linked page</main></body></html>",
+                )
+
+        create_page = crawler.factory.create_page
+
+        async def create_routed_page():
+            page = await create_page()
+            await page.route("https://example.com/**", homepage_handler)
+            return page
+
+        with patch.object(
+            crawler.factory,
+            "create_page",
+            side_effect=create_routed_page,
+        ):
+            bundle = await crawler.crawl_site("https://example.com/")
+
+        self.assertIn("https://example.com/footer-computers", bundle.manifest.discovered_urls)
+        self.assertIn("https://example.com/footer-phones", bundle.manifest.discovered_urls)
+        self.assertEqual(len(bundle.records), 1)
+        self.assertNotIn("/footer-computers", requested_paths)
+        self.assertNotIn("/footer-phones", requested_paths)
+
+    async def test_footer_category_links_are_not_selected(self):
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(
+                respect_robots_txt=False,
+                polite_delay_seconds=0.0,
+                post_load_settle_seconds=0.0,
+                max_pages=3,
+            ),
+            url_guard=MockTestGuard(),
+        )
+        requested_paths = []
+
+        async def homepage_handler(route):
+            path = urlparse(route.request.url).path
+            requested_paths.append(path)
+            if path == "/":
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body=(
+                        "<html><body><main>Store homepage</main>"
+                        "<footer><nav aria-label='Categories'>"
+                        "<a href='/footer-computers'>Computers</a>"
+                        "</nav></footer>"
+                        "<div role='contentinfo'><nav aria-label='Shop categories'>"
+                        "<a href='/footer-phones'>Phones</a>"
+                        "</nav></div></body></html>"
+                    ),
+                )
+            else:
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body="<html><body><main>Footer-linked page</main></body></html>",
+                )
+
+        create_page = crawler.factory.create_page
+
+        async def create_routed_page():
+            page = await create_page()
+            await page.route("https://example.com/**", homepage_handler)
+            return page
+
+        with patch.object(
+            crawler.factory,
+            "create_page",
+            side_effect=create_routed_page,
+        ):
+            bundle = await crawler.crawl_site("https://example.com/")
+
+        self.assertIn("https://example.com/footer-computers", bundle.manifest.discovered_urls)
+        self.assertIn("https://example.com/footer-phones", bundle.manifest.discovered_urls)
+        self.assertEqual(len(bundle.records), 1)
+        self.assertNotIn("/footer-computers", requested_paths)
+        self.assertNotIn("/footer-phones", requested_paths)
+
+    async def test_inferred_categories_still_obey_url_guard_and_robots(self):
+        class CategoryGuard(MockTestGuard):
+            def validate_url(self, url: str) -> UrlValidationResult:
+                if urlparse(url).path == "/computers":
+                    return UrlValidationResult(
+                        is_safe=False,
+                        reason="Category guard rejection",
+                    )
+                return super().validate_url(url)
+
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(
+                respect_robots_txt=True,
+                polite_delay_seconds=0.0,
+                post_load_settle_seconds=0.0,
+                max_pages=3,
+            ),
+            url_guard=CategoryGuard(),
+        )
+        requested_paths = []
+
+        async def configure_robots(_base_url, _total_deadline):
+            crawler.robots_policy.parse_robots_txt_content(
+                "https://example.com",
+                "User-agent: *\nDisallow: /phones",
+            )
+
+        async def homepage_handler(route):
+            path = urlparse(route.request.url).path
+            requested_paths.append(path)
+            if path == "/":
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body=(
+                        "<html><body><header><nav "
+                        "aria-label='Primary navigation'>"
+                        "<a href='/computers'>Computers</a>"
+                        "<a href='/phones'>Phones</a>"
+                        "</nav></header><main>Store homepage</main>"
+                        "<footer><nav aria-label='Categories'>"
+                        "<a href='/tablets'>Tablets</a>"
+                        "</nav></footer></body></html>"
+                    ),
+                )
+            else:
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body="<html><body><main>Category page</main></body></html>",
+                )
+
+        create_page = crawler.factory.create_page
+
+        async def create_routed_page():
+            page = await create_page()
+            await page.route("https://example.com/**", homepage_handler)
+            return page
+
+        with patch.object(
+            crawler, "fetch_robots_txt", side_effect=configure_robots
+        ):
+            with patch.object(
+                crawler.factory,
+                "create_page",
+                side_effect=create_routed_page,
+            ):
+                bundle = await crawler.crawl_site("https://example.com/")
+
+        skipped_by_url = {
+            entry["url"]: entry["reason"]
+            for entry in bundle.manifest.skipped_urls
+        }
+        self.assertIn(
+            "Category guard rejection",
+            skipped_by_url["https://example.com/computers"],
+        )
+        self.assertIn(
+            "Robots.txt disallowed",
+            skipped_by_url["https://example.com/phones"],
+        )
+        self.assertEqual(requested_paths, ["/"])
+        self.assertEqual(len(bundle.records), 1)
+
     async def test_malformed_base_url_is_recorded_without_starting_browser(self):
         crawler = SafeCrawler(
             policy=CrawlPolicy(respect_robots_txt=False),
