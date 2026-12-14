@@ -3,8 +3,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from app.models.api import EvidenceRecord, JobStatus, ResearchRequest, StoreProfile
+from app.services import pipeline_factory
 from app.services.pipeline_factory import (
     _host_resolver_rule,
     build_research_job_manager,
@@ -133,6 +135,12 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(repository.persisted.source_pages, [target_url])
         self.assertTrue(repository.persisted.marketing_gap_note)
         self.assertEqual(repository.statuses[-1].status, "succeeded")
+        # The shipped scoring_rules.json is unapproved (no weights/direction yet),
+        # so score_evidence() must return "not_configured" rather than raise, and
+        # to_fit_score_summary() must then be None -- the agreed "insufficient
+        # evidence" signal on StoreProfile.fit_score. This also proves pages_scanned
+        # reached the scorer without the pipeline crashing.
+        self.assertIsNone(repository.persisted.fit_score)
 
     async def test_crawl_with_no_accessible_pages_returns_unavailable(self) -> None:
         target_url = "https://example.com/"
@@ -160,6 +168,42 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(repository.statuses[-1].status, "unavailable")
         self.assertEqual(repository.statuses[-1].error.code, "crawl_unavailable")
         self.assertIsNone(repository.persisted)
+
+    async def test_pages_scanned_counts_only_accessible_records_and_reaches_the_scorer(
+        self,
+    ) -> None:
+        target_url = "https://example.com/"
+        bundle = FixtureBundle(
+            base_url=target_url,
+            records=[
+                FixtureRecord(target_url, target_url, access_state="Accessible"),
+                FixtureRecord(target_url + "about", target_url + "about", access_state="Accessible"),
+                FixtureRecord(target_url + "x", target_url + "x", access_state="Blocked"),
+            ],
+        )
+        repository = FixtureRepository()
+        guard = URLGuard(resolver=lambda hostname, port: _resolved_addresses())
+
+        async def crawl(target: ValidatedURL) -> FixtureBundle:
+            return bundle
+
+        manager = build_research_job_manager(
+            repository,
+            url_guard=guard,
+            crawler=crawl,
+            extractor=fixture_extraction,
+        )
+
+        with mock.patch.object(
+            pipeline_factory, "score_evidence", wraps=pipeline_factory.score_evidence
+        ) as scorer:
+            await manager.run_job(
+                "job-pages-scanned",
+                ResearchRequest(store_url=target_url),
+            )
+
+        scorer.assert_called_once()
+        self.assertEqual(scorer.call_args.kwargs["pages_scanned"], 2)
 
 
 async def _resolved_addresses() -> tuple[str, ...]:

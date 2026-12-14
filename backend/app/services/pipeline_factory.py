@@ -6,6 +6,7 @@ from typing import Any
 
 from app.analysis.evidence_validator import ValidationResult, to_confidence_bucket
 from app.analysis.narrative_service import generate_marketing_note
+from app.analysis.scoring import score_evidence
 from app.models.api import EvidenceRecord, ResearchRequest, StoreProfile
 from app.repositories.supabase_repository import SupabaseRepository
 from app.services.job_manager import ResearchJobManager
@@ -22,6 +23,7 @@ class ExtractionWork:
     target: ValidatedURL
     bundle: Any
     extraction: Any
+    pages_scanned: int
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,7 @@ class ValidatedExtraction:
     bundle: Any
     extraction: Any
     evidence: ValidationResult
+    pages_scanned: int
 
 
 Crawler = Callable[[ValidatedURL], Awaitable[Any]]
@@ -199,7 +202,12 @@ def build_research_job_manager(
             extraction = await asyncio.to_thread(extract_store_data, bundle)
         else:
             extraction = await asyncio.to_thread(extractor, bundle)
-        return ExtractionWork(target=target, bundle=bundle, extraction=extraction)
+        return ExtractionWork(
+            target=target,
+            bundle=bundle,
+            extraction=extraction,
+            pages_scanned=len(accessible),
+        )
 
     async def validate_evidence(work: ExtractionWork) -> ValidatedExtraction:
         from app.analysis.evidence_validator import validate_evidence
@@ -212,6 +220,7 @@ def build_research_job_manager(
             bundle=work.bundle,
             extraction=work.extraction,
             evidence=validation,
+            pages_scanned=work.pages_scanned,
         )
 
     async def analyze(work: ValidatedExtraction) -> StoreProfile:
@@ -221,7 +230,11 @@ def build_research_job_manager(
             work.extraction,
             work.evidence.records,
         )
-        profile.marketing_gap_note = await generate_marketing_note(profile.evidence)
+        result = score_evidence(work.evidence, pages_scanned=work.pages_scanned)
+        profile.fit_score = result.to_fit_score_summary()
+        profile.marketing_gap_note = await generate_marketing_note(
+            profile.evidence, score=result.to_narrative_score()
+        )
         return profile
 
     async def persist(job_id: str, profile: StoreProfile) -> StoreProfile:

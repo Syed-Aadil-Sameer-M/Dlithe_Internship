@@ -9,7 +9,11 @@ import logging
 import httpx
 
 from app.analysis.groq_client import LLMError, NarrativeLLM, build_llm
-from app.analysis.narrative_input import NarrativeInput, build_narrative_input
+from app.analysis.narrative_input import (
+    NarrativeInput,
+    NarrativeScore,
+    build_narrative_input,
+)
 from app.analysis.prompts.narrative import (
     NOTE_MAX_CHARS,
     NOTE_MAX_SENTENCES,
@@ -61,9 +65,10 @@ def _valid_ai_note(text: str, data: NarrativeInput) -> bool:
 async def generate_marketing_note(
     evidence: list[EvidenceRecord],
     *,
+    score: NarrativeScore | None = None,
     llm_factory: Callable[[], NarrativeLLM] = build_llm,
 ) -> str:
-    data = build_narrative_input(evidence)
+    data = build_narrative_input(evidence, score=score)
     fallback = _fallback(data)
     if not data.has_usable_facts:
         return fallback

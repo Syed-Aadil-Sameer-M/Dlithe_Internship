@@ -28,6 +28,9 @@ where = [".", ".."]
 include = ["app*", "browser_automation*", "scraper_detection*"]
 namespaces = false
 
+[tool.setuptools.package-data]
+app = ["analysis/config/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
