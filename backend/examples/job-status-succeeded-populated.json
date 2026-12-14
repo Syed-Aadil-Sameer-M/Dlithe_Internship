@@ -1,0 +1,101 @@
+{
+  "schema_version": "v1.0",
+  "job_id": "8f14e45f-ceea-467e-a1bc-2b0f0a2d3f1a",
+  "status": "succeeded",
+  "stage": "complete",
+  "progress": 100,
+  "created_at": "2026-12-14T06:00:00Z",
+  "updated_at": "2026-12-14T06:00:00Z",
+  "result": {
+    "store_id": 41,
+    "domain": "example-store.com",
+    "input_url": "https://example-store.com",
+    "name": "Example Store",
+    "category": "Apparel",
+    "country_code": "US",
+    "platform": "shopify",
+    "platform_confidence": "high",
+    "product_count_estimate": 120,
+    "price_min": 19.99,
+    "price_max": 89.99,
+    "price_currency": "USD",
+    "has_email_popup": "not_observed",
+    "has_sms_optin": "blocked",
+    "has_discount_offer": "not_observed",
+    "discount_text_sample": null,
+    "contact_email": null,
+    "contact_name": null,
+    "contact_phone": null,
+    "marketing_gap_note": "No email signup capture was found on the pages scanned. [F2]",
+    "source_pages": [
+      "https://example-store.com/",
+      "https://example-store.com/about"
+    ],
+    "evidence": [
+      {
+        "field_key": "platform",
+        "value": "shopify",
+        "status": "found",
+        "source_url": "https://example-store.com/",
+        "observed_at": "2026-12-14T06:00:00Z",
+        "method": "dom",
+        "confidence": "high",
+        "evidence_note": null
+      },
+      {
+        "field_key": "contact_email",
+        "value": null,
+        "status": "not_observed",
+        "source_url": null,
+        "observed_at": null,
+        "method": null,
+        "confidence": null,
+        "evidence_note": null
+      },
+      {
+        "field_key": "has_sms_optin",
+        "value": null,
+        "status": "blocked",
+        "source_url": null,
+        "observed_at": null,
+        "method": null,
+        "confidence": null,
+        "evidence_note": null
+      }
+    ],
+    "detected_technologies": [
+      {
+        "category": "ecommerce_platform",
+        "name": "Shopify",
+        "confidence": "high",
+        "evidence": "Shopify CDN script tag",
+        "source_url": "https://example-store.com/"
+      }
+    ],
+    "social_links": [
+      {
+        "platform": "instagram",
+        "url": "https://instagram.com/examplestore",
+        "follower_count": null,
+        "source_url": "https://example-store.com/"
+      }
+    ],
+    "fit_score": {
+      "total_score": 62,
+      "breakdown": {
+        "direction": "opportunity",
+        "coverage_pct": 66.7,
+        "criteria_assessed": 6,
+        "criteria_total": 9,
+        "email_signup_weight": 1.0,
+        "email_signup_points": 1.0,
+        "email_signup_state": "absent",
+        "email_signup_status": "not_observed"
+      },
+      "marketing_gap_note": null,
+      "formula_version": "v0.1-unapproved",
+      "confidence": "low"
+    }
+  },
+  "error": null
+}
