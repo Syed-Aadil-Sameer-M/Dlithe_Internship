@@ -1,0 +1,15 @@
+{
+  "schema_version": "v1.0",
+  "job_id": "job-example-002",
+  "status": "blocked",
+  "stage": "validate",
+  "progress": null,
+  "created_at": "2026-01-01T12:00:00Z",
+  "updated_at": "2026-01-01T12:00:00Z",
+  "result": null,
+  "error": {
+    "code": "disallowed_address",
+    "message": "The destination resolves to a non-public network address.",
+    "stage": "validate"
+  }
+}

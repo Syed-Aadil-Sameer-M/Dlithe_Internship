@@ -126,7 +126,7 @@ class BrowserFactoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(factory.browser)
         self.assertIsNone(factory.playwright)
 
-    
+
     async def test_cancellation_cleans_up_resources(self):
         """Verify asyncio task cancellation leaves no leaked resources."""
         factory = BrowserFactory()

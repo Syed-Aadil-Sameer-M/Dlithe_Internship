@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Ecommerce Platform Migration Guide</title>
+    <meta name="description" content="Comparing WooCommerce 8.0, Magento, and Shopify features for agencies.">
+    <link rel="canonical" href="https://agency.example.com/guide?ref=cdn.shopify.com">
+    <script src="https://tracker.example.com/pixel.js?next=https://cdn.shopify.com/s/files/1/demo.js"></script>
+    <script type="application/ld+json">
+    {
+        "@context": "https://schema.org",
+        "@type": "Article",
+        "description": "Code snippet: var Shopify = {}; var wc_add_to_cart_params = {};"
+    }
+    </script>
+    <script>
+        /* Example tutorial snippets only:
+           window.Shopify = {};
+           Shopify.theme = { name: "Dawn" };
+           var wc_add_to_cart_params = {};
+        */
+        // var Shopify = window.Shopify || {};
+        console.log("Static blog loaded");
+    </script>
+</head>
+<body class="blog-article light-theme">
+    <main class="comparison-wrapper not-shopify-section">
+        <div class="woocommerce comparison-card">
+            <a href="#shopify-section-pricing" data-note="mentions data-shopify only in prose">Pricing Matrix</a>
+        </div>
+        <form action="/newsletter/search" method="GET">
+            <input type="text" name="csrf_form_key" value="abc123">
+            <button type="submit">Search</button>
+        </form>
+    </main>
+</body>
+</html>
