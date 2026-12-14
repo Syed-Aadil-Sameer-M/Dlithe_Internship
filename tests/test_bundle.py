@@ -168,6 +168,35 @@ class CrawlBundleContractTests(unittest.TestCase):
         self.assertEqual(reconstructed.manifest.skipped_urls[0]["reason"], "Page limit")
         self.assertEqual(len(reconstructed.manifest.failed_urls), 2)
 
+    def test_access_reasons_round_trip_for_page_outcomes(self):
+        outcomes = (
+            (AccessState.ACCESSIBLE, 200, "Page successfully rendered and publicly accessible"),
+            (AccessState.BLOCKED, 403, "HTTP Access Denied with status code 403"),
+            (AccessState.UNAVAILABLE, None, "Navigation timed out"),
+        )
+        records = [
+            CrawlRecord(
+                canonical_url=f"https://example.com/{state.value.lower()}",
+                source_url=f"https://example.com/{state.value.lower()}",
+                page_type=PageType.OTHER,
+                http_status=status,
+                content_type="text/html" if status is not None else None,
+                access_state=state,
+                fetch_timestamp="2026-11-20T12:00:00Z",
+                access_reason=reason,
+            )
+            for state, status, reason in outcomes
+        ]
+        bundle = CrawlBundle(base_url="https://example.com", records=records)
+
+        reconstructed = CrawlBundle.from_json(bundle.to_json())
+
+        self.assertEqual(reconstructed, bundle)
+        self.assertEqual(
+            [record.access_reason for record in reconstructed.records],
+            [reason for _, _, reason in outcomes],
+        )
+
     def test_missing_required_fields_and_malformed_json(self):
         """Regression test: verify deserialization rejects missing required fields and malformed json."""
         # Malformed JSON

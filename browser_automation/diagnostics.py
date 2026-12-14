@@ -135,6 +135,7 @@ class CrawlDiagnostics:
                     "retries": pt.retries_count,
                     "http_status": pt.http_status,
                     "access_state": pt.access_state,
+                    "access_reason": pt.access_reason,
                     "error_message": pt.error_message,
                 }
                 for pt in self.page_timings

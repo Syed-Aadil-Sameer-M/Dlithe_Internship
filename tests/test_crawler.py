@@ -376,6 +376,16 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(contact.access_state, AccessState.BLOCKED)
         self.assertEqual(counts["/contact"], 2)
+        contact_timing = next(
+            timing
+            for timing in crawler.last_diagnostics.page_timings
+            if timing.url == contact.source_url
+        )
+        self.assertEqual(contact_timing.access_reason, contact.access_reason)
+        self.assertEqual(
+            crawler.last_diagnostics.to_dict()["pages"][-1]["access_reason"],
+            contact.access_reason,
+        )
 
     def test_strict_content_type_parsing(self):
         """Regression test: verify strict media type validation."""
@@ -501,6 +511,54 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             bundle = await crawler.crawl_site("https://example.com")
 
         self.assertLessEqual(len(bundle.records), 1)
+
+    async def test_serial_crawls_keep_diagnostics_with_their_own_crawl(self):
+        crawler = SafeCrawler(
+            policy=CrawlPolicy(
+                max_pages=1,
+                respect_robots_txt=False,
+                polite_delay_seconds=0.0,
+                post_load_settle_seconds=0.0,
+                max_scroll_attempts=0,
+            ),
+            url_guard=MockTestGuard(),
+        )
+        create_page = crawler.factory.create_page
+
+        async def create_routed_page():
+            page = await create_page()
+
+            async def homepage(route):
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body=b"<html><body><main>Store content.</main></body></html>",
+                )
+
+            await page.route("**/*", homepage)
+            return page
+
+        with patch.object(
+            crawler.factory, "create_page", side_effect=create_routed_page
+        ):
+            first_bundle = await crawler.crawl_site("https://example.com/first")
+            first_diagnostics = crawler.last_diagnostics
+            second_bundle = await crawler.crawl_site("https://example.com/second")
+            second_diagnostics = crawler.last_diagnostics
+
+        self.assertIsNot(first_diagnostics, second_diagnostics)
+        self.assertEqual(first_diagnostics.base_url, first_bundle.base_url)
+        self.assertEqual(second_diagnostics.base_url, second_bundle.base_url)
+        self.assertEqual(first_diagnostics.page_timings[0].url, first_bundle.base_url)
+        self.assertEqual(second_diagnostics.page_timings[0].url, second_bundle.base_url)
+        self.assertEqual(
+            second_diagnostics.page_timings[0].access_reason,
+            second_bundle.records[0].access_reason,
+        )
+        self.assertEqual(
+            second_diagnostics.to_dict()["pages"][0]["access_reason"],
+            second_bundle.records[0].access_reason,
+        )
 
     async def test_crawler_unsupported_content_type_rejected(self):
         """Regression test: verify non-HTML response (e.g. JSON) is rejected."""
@@ -1201,6 +1259,14 @@ class SafeCrawlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.access_state, AccessState.UNAVAILABLE)
         self.assertIsNotNone(record.error_message)
         self.assertEqual(record.observation_metadata.email_input, TriState.UNKNOWN)
+        self.assertEqual(
+            crawler.last_diagnostics.page_timings[0].access_reason,
+            record.access_reason,
+        )
+        self.assertEqual(
+            crawler.last_diagnostics.to_dict()["pages"][0]["access_reason"],
+            record.access_reason,
+        )
         self.assertGreater(
             crawler.last_diagnostics.page_timings[0].navigation_duration_ms,
             0.0,

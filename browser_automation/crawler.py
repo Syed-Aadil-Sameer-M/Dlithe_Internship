@@ -29,7 +29,7 @@ from browser_automation.exceptions import (
 )
 from browser_automation.factory import BrowserFactory
 from browser_automation.guard import BaseUrlGuard, FailClosedUrlGuard
-from browser_automation.inspector import inspect_page_dom, wait_for_dom_readiness
+from browser_automation.inspector import inspect_page_dom
 from browser_automation.logging import logger
 from browser_automation.diagnostics import CrawlDiagnostics, PageTiming
 from browser_automation.policy import (
@@ -151,7 +151,12 @@ def _enforce_declared_response_size(
 
 
 class SafeCrawler:
-    """Safe crawler orchestrating deterministic navigation, policy enforcement, and bundle production."""
+    """Safe crawler for serial crawl execution.
+
+    An instance is stateful and supports one crawl at a time. Concurrent crawls
+    require separate SafeCrawler instances with separate BrowserFactory
+    instances; ``last_diagnostics`` describes the current serial crawl.
+    """
 
     def __init__(
         self,
