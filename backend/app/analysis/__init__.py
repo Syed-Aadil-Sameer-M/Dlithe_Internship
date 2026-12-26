@@ -31,6 +31,7 @@ from app.analysis.scoring import (
     load_scoring_config,
     score_evidence,
 )
+from app.analysis.technology_evidence import technologies_to_evidence
 from app.analysis.evidence_validator import (
     ValidationIssue,
     ValidationResult,
@@ -40,6 +41,7 @@ from app.analysis.evidence_validator import (
 )
 
 __all__ = [
+    "technologies_to_evidence",
     "CriterionResult",
     "ScoreResult",
     "ScoringConfig",

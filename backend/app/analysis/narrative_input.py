@@ -298,8 +298,13 @@ def build_narrative_input(
                         withheld.append(key)
                 else:
                     candidates.append(clean)
-            if candidates:
-                value = min(candidates, key=lambda v: (type(v).__name__, str(v)))
+            unique = sorted({c for c in candidates}, key=lambda v: (type(v).__name__, str(v)))
+            if len(unique) == 1:
+                value = unique[0]
+            elif unique:
+                # Several different values (for example tools from separate records):
+                # show them all, sorted, rather than silently picking one.
+                value = sanitize_text(", ".join(str(v) for v in unique[:5]), MAX_VALUE_CHARS)
         facts.append(
             NarrativeFact(
                 ref=f"F{index}",
