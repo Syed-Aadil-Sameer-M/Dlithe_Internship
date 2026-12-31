@@ -1,0 +1,100 @@
+.products-table-container {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+}
+
+.products-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-xs);
+  text-align: left;
+}
+
+.products-table th,
+.products-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.products-table th {
+  background-color: var(--color-surface-muted);
+  font-weight: 700;
+  color: var(--color-text-secondary);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+
+.products-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.products-table tbody tr:hover {
+  background-color: var(--color-surface-muted);
+}
+
+.products-table__title {
+  font-weight: 600;
+  color: var(--color-text);
+  max-width: 200px;
+}
+
+.products-table__desc-cell {
+  max-width: 220px;
+}
+
+.products-table__desc {
+  display: block;
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.products-table__price {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--color-primary-text);
+  white-space: nowrap;
+}
+
+.products-table__price-orig {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-muted);
+  text-decoration: line-through;
+  white-space: nowrap;
+}
+
+.products-table__price-discount {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--color-success);
+  white-space: nowrap;
+}
+
+.products-table__currency {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-secondary);
+}
+
+.products-table__link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--color-primary-text);
+  text-decoration: none;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.products-table__link:hover {
+  text-decoration: underline;
+  color: var(--color-primary-hover);
+}

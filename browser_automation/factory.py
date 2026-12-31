@@ -45,9 +45,14 @@ class BrowserFactory:
         self.playwright = await async_playwright().start()
 
         try:
+            launch_options: dict[str, object] = {
+                "headless": self.launch_config.headless,
+                "slow_mo": self.launch_config.slow_mo_ms,
+            }
+            if self.launch_config.args:
+                launch_options["args"] = list(self.launch_config.args)
             self.browser = await self.playwright.chromium.launch(
-                headless=self.launch_config.headless,
-                slow_mo=self.launch_config.slow_mo_ms,
+                **launch_options,
             )
         except BaseException:
             logger.exception("Failed to launch browser. Cleaning up Playwright.")

@@ -1,0 +1,116 @@
+.research-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  margin-top: 6px;
+  transition: all var(--duration) var(--ease);
+}
+
+.research-status__icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface-muted);
+  color: var(--color-text-secondary);
+}
+
+.research-status__icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.research-status__content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.research-status__title {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--color-text);
+  line-height: 1.2;
+}
+
+.research-status__message {
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  line-height: 1.2;
+}
+
+/* Status variants */
+.research-status--idle {
+  border-color: var(--color-border);
+  background-color: var(--color-surface-muted);
+}
+
+.research-status--validating,
+.research-status--queued,
+.research-status--crawling,
+.research-status--processing {
+  border-color: var(--color-info-border);
+  background-color: var(--color-info-bg);
+}
+
+.research-status--validating .research-status__icon,
+.research-status--queued .research-status__icon,
+.research-status--crawling .research-status__icon,
+.research-status--processing .research-status__icon {
+  background-color: var(--color-primary-soft);
+  color: var(--color-primary-text);
+  animation: pulse 1.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.research-status--succeeded {
+  border-color: var(--color-success-border);
+  background-color: var(--color-success-bg);
+}
+
+.research-status--succeeded .research-status__icon {
+  background-color: var(--color-success-bg);
+  border: 1px solid var(--color-success-border);
+  color: var(--color-success);
+}
+
+.research-status--blocked {
+  border-color: var(--color-warning-border);
+  background-color: var(--color-warning-bg);
+}
+
+.research-status--blocked .research-status__icon {
+  background-color: var(--color-warning-bg);
+  color: var(--color-warning);
+}
+
+.research-status--unavailable,
+.research-status--failed {
+  border-color: var(--color-error-border);
+  background-color: var(--color-error-bg);
+}
+
+.research-status--unavailable .research-status__icon,
+.research-status--failed .research-status__icon {
+  background-color: var(--color-error-bg);
+  color: var(--color-error);
+}
+
+@keyframes pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.65;
+    transform: scale(0.95);
+  }
+}

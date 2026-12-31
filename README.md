@@ -1,45 +1,78 @@
-# Dlithe_Internship
+# Store Research Tool
 
-## Browser automation: rendered-page readiness
+The Store Research Tool collects evidence from bounded scans of publicly
+accessible e-commerce pages, identifies store and marketing technologies, and
+returns a structured store profile.
 
-`SafeCrawler` waits for `DOMContentLoaded`, then applies a short bounded settling
-delay before capturing rendered HTML. This gives commerce pages time to render
-late product, offer, and storefront UI without waiting indefinitely for analytics
-or other network activity. The selected readiness strategy and observed wait
-duration are recorded in each page's `observation_metadata.extra_signals`.
+## Project layout
 
-Configure the delay with `CrawlPolicy(post_load_settle_seconds=0.25)`. It defaults
-to 0.25 seconds, accepts zero to disable the extra wait, and is capped at two
-seconds. The wait is limited by the remaining crawl deadline; deadline expiry is
-reported as an unavailable page. This is a bounded capture window, not a guarantee
-that a page has finished all asynchronous work.
+- `backend/` — FastAPI API, URL guard, orchestration, analysis, and Supabase
+  repository.
+- `browser_automation/` — bounded Playwright crawling and the `CrawlBundle`
+  contract.
+- `scraper_detection/` — store, product, technology, and observation extraction.
+- `frontend/` — React dashboard and report views.
+- `supabase/migrations/` — ordered PostgreSQL schema migrations.
 
-After capture, DOM inspection compares visible signals before and after the
-configured bounded scroll checks (`CrawlPolicy.max_scroll_attempts`, hard-capped
-at two). Per-signal states are recorded in
-`observation_metadata.extra_signals.scroll_observation.signals`, distinguishing
-`observed_before_scroll`, `observed_after_scroll`,
-`not_observed_within_window`, and `unknown`. “Not observed” is not proof of
-absence. The same object reports performed scrolls, completed rechecks, and
-whether the observation window completed. Email/phone fields and offer/dialog
-markers prefer semantic labels and ARIA attributes; class and ID heuristics are
-fallbacks. The crawler never reads entered input values, submits forms, or
-accepts/rejects/dismisses consent. The readiness wait and DOM inspection do not
-bypass the crawler's robots, URL-guard, redirect, deadline, or response-size
-policies.
+Persistence is Supabase PostgreSQL only. Use the versioned SQL migrations and
+keep the service-role key on the backend; do not introduce SQLite or expose
+service credentials to the browser.
 
-## Browser automation: retries and request pacing
+## Backend
 
-Navigation retries are bounded by `CrawlPolicy.max_retries` (two retries by
-default) and the total crawl deadline. HTTP 408, 429, and selected transient
-server responses (500, 502, 503, and 504) may be retried with jittered
-exponential backoff. A valid `Retry-After` value in seconds or HTTP-date format
-takes precedence; waits are capped by `max_retry_delay_seconds` (30 seconds by
-default). `retry_backoff_base_seconds` defaults to one second. Permanent client
-errors, CAPTCHA/bot challenges, and explicit access denials are not retried.
+From `backend/`, install the project and test dependencies:
 
-Requests are paced per normalized origin using `polite_delay_seconds` (one
-second by default). A 429 pauses further requests to that origin for the
-bounded server-provided or backoff delay. Unrelated origins have independent
-pacing state. Robots.txt retrieval is not retried and retains its configured
-fail-closed behavior.
+```powershell
+python -m pip install -e ".[test]"
+```
+
+Run the API:
+
+```powershell
+python -m uvicorn app.main:app --reload
+```
+
+`GET /health` and `GET /api/v1/version` are available in the base app. The
+`POST /api/v1/research` and `GET /api/v1/jobs/{job_id}` contracts are present,
+but return a structured HTTP 503 until the application is configured with the
+integrated research pipeline.
+
+Run backend tests from `backend/`:
+
+```powershell
+python -m pytest
+```
+
+## Frontend
+
+From `frontend/`, install the locked dependencies and run the available checks:
+
+```powershell
+npm ci
+npm test
+npm run build
+```
+
+Set the frontend API base URL only to the backend's public API URL. Never put
+Supabase service-role credentials in frontend configuration.
+
+## Browser and evidence boundaries
+
+The crawler uses bounded readiness waits and scroll checks rather than waiting
+indefinitely for network activity or scrolling without limit. It records
+`observed`, `not_observed`, or `unknown` observations; not observed is not proof
+of absence. It does not submit forms, read visitor-entered form values, make
+consent choices, or bypass robots, URL-guard, redirect, deadline, or response
+size policies.
+
+Evidence uses `found`, `not_observed`, `unavailable`, `unverified`, `blocked`,
+and `error`. Factual profile values must retain their evidence source and
+qualification. Scores are deterministic; optional AI output may only describe
+validated facts and must fall back safely when unavailable.
+
+## Database documentation
+
+The authoritative schema is defined by `supabase/migrations/`; the root
+`store_research_tool_final_schema.sql` is a PostgreSQL snapshot. See
+[`docs/DB_SCHEMA_REFERENCE.md`](./docs/DB_SCHEMA_REFERENCE.md) for the current
+tables and API-to-database status mapping.

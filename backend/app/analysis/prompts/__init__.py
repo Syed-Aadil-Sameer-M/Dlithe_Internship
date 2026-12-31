@@ -1,0 +1,1 @@
+"""Prompt templates for D4's AI narrative."""

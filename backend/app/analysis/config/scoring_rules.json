@@ -1,0 +1,19 @@
+{
+  "notes": "UNAPPROVED. Weights, direction and limits are intentionally empty: the team and the company must set them (see the Fit-Score Specification). The engine refuses to score while approved is false. Criteria and roles below are a PROPOSAL.",
+  "formula_version": "v0.1-unapproved",
+  "approved": false,
+  "direction": null,
+  "min_coverage_pct": null,
+  "min_pages_for_absence": null,
+  "criteria": [
+    {"key": "platform_supported", "label": "Supported e-commerce platform", "kind": "value_in", "fields": ["platform"], "allowed": ["shopify", "woocommerce", "magento"], "role": "qualifier", "weight": null, "absence_eligible": false},
+    {"key": "contact_reachable", "label": "Contact reachable", "kind": "flag", "fields": ["contact_email", "contact_phone"], "role": "qualifier", "weight": null, "absence_eligible": false},
+    {"key": "social_presence", "label": "Social presence", "kind": "flag", "fields": ["social_links"], "role": "marketing", "weight": null, "absence_eligible": false},
+    {"key": "email_signup", "label": "Email signup", "kind": "flag", "fields": ["has_email_popup"], "role": "marketing", "weight": null, "absence_eligible": false},
+    {"key": "sms_optin", "label": "SMS opt-in", "kind": "flag", "fields": ["has_sms_optin"], "role": "marketing", "weight": null, "absence_eligible": false},
+    {"key": "discount_offer", "label": "Discount offer", "kind": "flag", "fields": ["has_discount_offer"], "role": "marketing", "weight": null, "absence_eligible": false},
+    {"key": "email_marketing_tool", "label": "Email-marketing tool detected", "kind": "technology", "fields": ["detected_technologies"], "names": ["Klaviyo", "Mailchimp"], "role": "marketing", "weight": null, "absence_eligible": false},
+    {"key": "sms_tool", "label": "SMS tool detected", "kind": "technology", "fields": ["detected_technologies"], "names": ["SMSBump"], "role": "marketing", "weight": null, "absence_eligible": false},
+    {"key": "review_app", "label": "Review app detected", "kind": "technology", "fields": ["detected_technologies"], "names": ["Yotpo", "Okendo", "Stamped", "Judge.me"], "role": "marketing", "weight": null, "absence_eligible": false}
+  ]
+}
