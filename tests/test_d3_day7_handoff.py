@@ -14,6 +14,7 @@ Validates the complete Week 1 extraction handoff layer:
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from enum import Enum
@@ -23,7 +24,6 @@ from typing import Any
 import pytest
 
 from scraper_detection.pipeline import (
-    D3ExtractionPipeline,
     StoreExtractionResult,
     extract_store_data,
 )
@@ -428,6 +428,15 @@ def test_blocked_bundle_produces_blocked_evidence():
 
 def test_no_network_and_no_playwright_isolation():
     """Verify that D3 pipeline has no Playwright imports and operates strictly offline."""
-    assert "playwright" not in sys.modules
-    pipeline = D3ExtractionPipeline()
-    assert hasattr(pipeline, "process_bundle")
+    probe = (
+        "import sys\n"
+        "from scraper_detection.pipeline import D3ExtractionPipeline\n"
+        "assert not any(name == 'playwright' or name.startswith('playwright.') "
+        "for name in sys.modules)\n"
+        "assert hasattr(D3ExtractionPipeline(), 'process_bundle')\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+    )

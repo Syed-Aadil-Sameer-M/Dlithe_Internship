@@ -45,6 +45,7 @@ class APIModel(BaseModel):
 class ResearchRequest(APIModel):
     schema_version: Literal["v1.0"] = API_SCHEMA_VERSION
     store_url: str = Field(min_length=1, max_length=2048)
+    force_refresh: bool = False
 
 
 class ErrorResponse(APIModel):

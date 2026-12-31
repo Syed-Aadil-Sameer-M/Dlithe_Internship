@@ -240,6 +240,9 @@ def build_research_job_manager(
     async def persist(job_id: str, profile: StoreProfile) -> StoreProfile:
         return await repository.persist_profile(job_id, profile)
 
+    async def get_cached_profile(target: ValidatedURL) -> StoreProfile | None:
+        return await repository.get_fresh_cached_profile(target.hostname)
+
     dependencies = PipelineDependencies(
         validate_url=validate,
         crawl=crawl,
@@ -247,6 +250,7 @@ def build_research_job_manager(
         validate_evidence=validate_evidence,
         score_and_narrative=analyze,
         persist=persist,
+        get_cached_profile=get_cached_profile,
     )
     return ResearchJobManager(
         guard,

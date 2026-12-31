@@ -26,6 +26,11 @@ python -m uvicorn app.main:app --reload
 
 - Health check: `GET /health`
 - API version: `GET /api/v1/version`
+- Submit research: `POST /api/v1/research` with `store_url`; optional
+  `force_refresh: true` bypasses a fresh cache entry. A cache hit still creates
+  a separate persisted job/run.
+- Job status: `GET /api/v1/jobs/{job_id}`
+- Persisted JSON report: `GET /api/v1/jobs/{job_id}/export.json`
 - OpenAPI UI: `/docs`
 
 ## Tests

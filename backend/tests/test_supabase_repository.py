@@ -1,6 +1,7 @@
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest import mock
 
 import httpx
 
@@ -26,6 +27,8 @@ class FakeSupabaseClient:
         self.calls: list[dict[str, Any]] = []
         self.failures: dict[str, list[Exception]] = {}
         self.job_row: object = None
+        self.cache_row: object = None
+        self.cache_run_row: object = None
 
     def table(self, name: str) -> "FakeQuery":
         return FakeQuery(self, name)
@@ -81,6 +84,10 @@ class FakeQuery:
         if pending_failures:
             raise pending_failures.pop(0)
         if self.maybe_single_row:
+            if self.table_name == "cache_entries":
+                return FakeResponse(self.client.cache_row)
+            if self.table_name == "crawl_runs" and ("id", 72) in self.filters:
+                return FakeResponse(self.client.cache_run_row)
             return FakeResponse(self.client.job_row)
         if self.returns_single_row and self.table_name == "stores":
             return FakeResponse({"id": 31})
@@ -251,7 +258,10 @@ class SupabaseRepositoryTests(unittest.IsolatedAsyncioTestCase):
         cache_call = next(
             item for item in client.calls if item["table"] == "cache_entries"
         )
-        self.assertEqual(cache_call["payload"]["cache_key"], "example.com")
+        self.assertEqual(
+            cache_call["payload"]["cache_key"],
+            repository._cache_key("Example.COM."),
+        )
         self.assertEqual(cache_call["payload"]["schema_version"], "v1.0")
         profile_call = next(
             item for item in client.calls if item["table"] == "store_profiles"
@@ -260,6 +270,107 @@ class SupabaseRepositoryTests(unittest.IsolatedAsyncioTestCase):
             profile_call["payload"]["marketing_gap_note"],
             "Validated public-page facts are available. [F1]",
         )
+
+    async def test_fresh_cache_rehydrates_only_completed_versioned_runs(self) -> None:
+        client = FakeSupabaseClient()
+        repository = SupabaseRepository(client)
+        now = datetime.now(timezone.utc)
+        client.cache_row = {
+            "crawl_id": 72,
+            "schema_version": "v1.0",
+            "expires_at": (now + timedelta(hours=1)).isoformat(),
+        }
+        client.cache_run_row = {
+            "job_id": "job-cached",
+            "status": "success",
+            "schema_version": "v1.0",
+        }
+        client.job_row = {
+            "job_id": "job-cached",
+            "status": "success",
+            "stage": "complete",
+            "progress": 100,
+            "started_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+            "schema_version": "v1.0",
+            "stores": {
+                "id": 31,
+                "domain": "example.com",
+                "input_url": "https://example.com",
+                "platform": "unknown",
+                "platform_confidence": "low",
+            },
+            "store_profiles": {
+                "has_email_popup": "not_observed",
+                "has_sms_optin": "not_observed",
+                "has_discount_offer": "not_observed",
+                "source_pages": [],
+            },
+            "field_evidence": [],
+            "detected_technologies": [],
+            "social_links": [],
+            "fit_scores": None,
+        }
+
+        profile = await repository.get_fresh_cached_profile("Example.COM.")
+
+        self.assertEqual(profile.domain, "example.com")
+        self.assertEqual(profile.store_id, 31)
+        cache_lookup = next(
+            call for call in client.calls if call["table"] == "cache_entries"
+        )
+        self.assertEqual(
+            cache_lookup["filters"],
+            [("cache_key", repository._cache_key("example.com"))],
+        )
+
+    async def test_incompatible_cache_entry_is_a_miss(self) -> None:
+        client = FakeSupabaseClient()
+        repository = SupabaseRepository(client)
+        client.cache_row = {
+            "crawl_id": 72,
+            "schema_version": "old-schema",
+            "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        }
+
+        profile = await repository.get_fresh_cached_profile("example.com")
+
+        self.assertIsNone(profile)
+        self.assertEqual(
+            [call["table"] for call in client.calls],
+            ["cache_entries"],
+        )
+
+    async def test_expired_cache_entry_is_a_miss(self) -> None:
+        client = FakeSupabaseClient()
+        repository = SupabaseRepository(client)
+        client.cache_row = {
+            "crawl_id": 72,
+            "schema_version": "v1.0",
+            "expires_at": (
+                datetime.now(timezone.utc) - timedelta(hours=1)
+            ).isoformat(),
+        }
+
+        profile = await repository.get_fresh_cached_profile("example.com")
+
+        self.assertIsNone(profile)
+        self.assertEqual(
+            [call["table"] for call in client.calls],
+            ["cache_entries"],
+        )
+
+    async def test_cache_key_changes_when_rule_version_changes(self) -> None:
+        repository = SupabaseRepository(FakeSupabaseClient())
+        initial = repository._cache_key("example.com")
+
+        with mock.patch(
+            "app.repositories.supabase_repository.CACHE_RULE_VERSION",
+            "store-profile-rules-v2",
+        ):
+            updated = repository._cache_key("example.com")
+
+        self.assertNotEqual(initial, updated)
 
     async def test_retries_transient_error_with_a_bounded_attempt_count(self) -> None:
         client = FakeSupabaseClient()

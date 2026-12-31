@@ -1,3 +1,5 @@
+import json
+import logging
 import unittest
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
@@ -137,3 +139,40 @@ class ResearchJobManagerTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(repository.updated[-1].progress, 100)
+
+    async def test_worker_logs_correlated_lifecycle_without_request_url(self) -> None:
+        repository = FixtureRepository()
+        manager = ResearchJobManager(
+            FixtureURLGuard(),
+            repository,
+            FixtureOrchestrator(),
+        )
+        request = ResearchRequest(
+            store_url="https://example.com/?token=do-not-log&email=person%40example.com"
+        )
+
+        with self.assertLogs("app.observability", level="INFO") as captured:
+            await manager.run_job(
+                "job-123",
+                request,
+                correlation_id="trace-123",
+            )
+
+        events = [json.loads(record.getMessage()) for record in captured.records]
+        self.assertTrue(
+            any(
+                event["event"] == "research_stage_started"
+                and event["stage"] == "crawl"
+                for event in events
+            )
+        )
+        finished = next(
+            event for event in events if event["event"] == "research_job_finished"
+        )
+        self.assertEqual(finished["correlation_id"], "trace-123")
+        self.assertEqual(finished["job_id"], "job-123")
+        self.assertEqual(finished["outcome"], "succeeded")
+        self.assertGreaterEqual(finished["duration_ms"], 0)
+        messages = "\n".join(record.getMessage() for record in captured.records)
+        self.assertNotIn("do-not-log", messages)
+        self.assertNotIn("person%40example.com", messages)

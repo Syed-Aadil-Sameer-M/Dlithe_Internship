@@ -32,6 +32,9 @@ class FixtureRepository:
         self.persisted: StoreProfile | None = None
         self.statuses: list[JobStatus] = []
 
+    async def get_fresh_cached_profile(self, domain: str) -> StoreProfile | None:
+        return None
+
     async def persist_profile(self, job_id: str, profile: StoreProfile) -> StoreProfile:
         self.persisted = profile.model_copy(update={"store_id": 41})
         return self.persisted

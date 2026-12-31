@@ -4,6 +4,7 @@ import json
 import logging
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal, TypeVar
 
 import httpx
@@ -24,6 +25,9 @@ T = TypeVar("T")
 RETRY_ATTEMPTS = 3
 CACHE_TTL = timedelta(hours=24)
 SCHEMA_VERSION = "v1.0"
+# Bump this when extraction/detection semantics change. The score config is
+# fingerprinted separately so approvals and weight changes also invalidate cache.
+CACHE_RULE_VERSION = "store-profile-rules-v1"
 RepositoryStatus = Literal["failed", "unavailable"]
 
 
@@ -44,6 +48,72 @@ class RepositoryError(Exception):
 class SupabaseRepository:
     def __init__(self, client: SupabaseClientProtocol) -> None:
         self._client = client
+
+    async def get_fresh_cached_profile(self, domain: str) -> StoreProfile | None:
+        cache_key = self._cache_key(domain)
+        cache_response = await self._execute(
+            lambda: (
+                self._client.table("cache_entries")
+                .select("crawl_id,schema_version,expires_at")
+                .eq("cache_key", cache_key)
+                .maybe_single()
+                .execute()
+            )
+        )
+        cache_row = getattr(cache_response, "data", None)
+        if cache_row is None:
+            return None
+        if not isinstance(cache_row, dict):
+            raise RepositoryError(
+                "invalid_database_response",
+                "The database returned an invalid cache entry.",
+            )
+        if cache_row.get("schema_version") != SCHEMA_VERSION:
+            return None
+
+        try:
+            expires_at = datetime.fromisoformat(
+                str(cache_row["expires_at"]).replace("Z", "+00:00")
+            )
+            if expires_at.tzinfo is None:
+                raise ValueError("Cache expiry must include a timezone.")
+            crawl_id = cache_row["crawl_id"]
+            if not isinstance(crawl_id, int) or crawl_id < 1:
+                raise ValueError("Cache entry has an invalid crawl identifier.")
+        except (KeyError, TypeError, ValueError) as error:
+            raise RepositoryError(
+                "invalid_database_response",
+                "The database returned an invalid cache entry.",
+            ) from error
+
+        if expires_at <= datetime.now(timezone.utc):
+            return None
+
+        run_response = await self._execute(
+            lambda: (
+                self._client.table("crawl_runs")
+                .select("job_id,status,schema_version")
+                .eq("id", crawl_id)
+                .maybe_single()
+                .execute()
+            )
+        )
+        run_row = getattr(run_response, "data", None)
+        if not isinstance(run_row, dict):
+            return None
+        job_id = run_row.get("job_id")
+        if (
+            run_row.get("status") != "success"
+            or run_row.get("schema_version") != SCHEMA_VERSION
+            or not isinstance(job_id, str)
+            or not job_id
+        ):
+            return None
+
+        cached_job = await self.get_job_status(job_id)
+        if cached_job is None or cached_job.status != "succeeded":
+            return None
+        return cached_job.result
 
     async def create_job(
         self,
@@ -385,7 +455,7 @@ class SupabaseRepository:
                 self._client.table("cache_entries")
                 .upsert(
                     {
-                        "cache_key": domain,
+                        "cache_key": self._cache_key(domain),
                         "crawl_id": crawl_id,
                         "schema_version": SCHEMA_VERSION,
                         "created_at": created_at.isoformat(),
@@ -396,6 +466,25 @@ class SupabaseRepository:
                 .execute()
             )
         )
+
+    @classmethod
+    def _cache_key(cls, domain: str) -> str:
+        canonical_domain = cls._canonical_domain(domain)
+        rules_path = (
+            Path(__file__).parents[1]
+            / "analysis"
+            / "config"
+            / "scoring_rules.json"
+        )
+        try:
+            scoring_rules_digest = hashlib.sha256(rules_path.read_bytes()).hexdigest()
+        except OSError:
+            scoring_rules_digest = "unavailable"
+        versioned_key = (
+            f"{canonical_domain}|{SCHEMA_VERSION}|{CACHE_RULE_VERSION}|"
+            f"{scoring_rules_digest}"
+        )
+        return hashlib.sha256(versioned_key.encode("utf-8")).hexdigest()
 
     async def _mark_run_failed(self, crawl_id: int, error_code: str) -> None:
         await self._execute(

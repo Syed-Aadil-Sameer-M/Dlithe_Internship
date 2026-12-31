@@ -10,16 +10,18 @@ It identifies the major testing areas, expected results and validation status.
 
 | ID | Module | Test Area | Expected Result | Status |
 |---|---|---|---|---|
-| QA-01 | Backend (D1) | API health check | Health endpoint returns a successful response | Pending |
-| QA-02 | Backend (D1) | URL validation | Invalid or unsafe URLs are rejected | Pending |
+| QA-01 | Backend (D1) | API health check | Health endpoint returns a successful response | Verified |
+| QA-02 | Backend (D1) | URL validation | Invalid or unsafe URLs are rejected | Verified |
 | QA-03 | Browser Automation (D2) | Browser launch | Chromium launches successfully | Verified |
 | QA-04 | Browser Automation (D2) | Page navigation | Public pages load and return crawl information | Verified |
-| QA-05 | Scraper Detection (D3) | Platform detection | Shopify, WooCommerce and Magento are identified correctly | Pending integration |
-| QA-06 | Evidence & Scoring (D4) | Evidence validation | Evidence records are validated correctly | Pending integration |
-| QA-07 | Evidence & Scoring (D4) | Score calculation | Scores are deterministic and within the expected range | Pending integration |
-| QA-08 | Frontend (D5) | Frontend build | Production build completes successfully | Pending |
-| QA-09 | Integration | Pipeline execution | Modules exchange data using agreed contracts | Pending |
-| QA-10 | Deployment | Deployment smoke test | Deployed application responds successfully | Pending |
+| QA-05 | Scraper Detection (D3) | Platform detection | Shopify, WooCommerce and Magento are identified correctly | Verified with fixtures |
+| QA-06 | Evidence & Scoring (D4) | Evidence validation | Evidence records are validated correctly | Verified |
+| QA-07 | Evidence & Scoring (D4) | Score calculation | Scores are deterministic and within the expected range | Engine verified; publication gated on approval |
+| QA-08 | Frontend (D5) | Frontend build | Production build completes successfully | Verified |
+| QA-09 | Integration | Pipeline execution | Modules exchange data using agreed contracts | Offline API-to-export flow verified |
+| QA-10 | Deployment | Deployment smoke test | Deployed application responds successfully | Blocked: no approved host; local Docker unavailable |
+| QA-11 | Backend (D1) | Correlated lifecycle logs | Job/stage outcomes are diagnosable without request or page content | Verified |
+| QA-12 | Backend (D1) | Batch API scope | Unapproved batch endpoint remains unavailable | Verified: documented deferral and route test |
 
 ## 3. Test Categories
 
@@ -112,14 +114,14 @@ Fixtures should cover successful extraction, missing information, invalid input,
 
 | ID | Integration Requirement | Status |
 |---|---|---|
-| INT-01 | D1 backend source and API contracts available | Pending |
-| INT-02 | D2 CrawlBundle contract available | Pending |
-| INT-03 | D3 EvidenceRecord contract available | Pending |
-| INT-04 | D4 validation and scoring integration available | Pending |
-| INT-05 | D5 frontend integration available | Pending |
-| INT-06 | Health endpoint available | Pending |
-| INT-07 | Shared test fixtures available | Pending |
-| INT-08 | Integrated CI tests executable | Pending |
+| INT-01 | D1 backend source and API contracts available | Implemented; team sign-off pending |
+| INT-02 | D2 CrawlBundle contract available | Available and fixture-tested |
+| INT-03 | D3 EvidenceRecord contract available | Available and fixture-tested |
+| INT-04 | D4 validation and scoring integration available | Integrated; fit-score publication remains disabled pending approval |
+| INT-05 | D5 frontend integration available | JSON export integrated; XLSX/PDF service handoff pending |
+| INT-06 | Health endpoint available | Verified |
+| INT-07 | Shared test fixtures available | Verified |
+| INT-08 | Integrated CI tests executable | Backend/frontend verified; root suite has timing-sensitive failures noted below |
 
 Update each status only after verification.
 
@@ -136,3 +138,19 @@ For every executed test, record:
 - Related defect ID, if applicable
 
 Test results must be supported by execution output or CI evidence.
+
+### Current local validation
+
+| Execution date | Command | Result |
+|---|---|---|
+| 2026-12-24 | `python -m pytest -q` from `backend/` | Passed: 265 tests |
+| 2026-12-24 | `py -3.15 -m pytest -q` from repository root | 290 passed, 2 timing-sensitive crawler tests failed in the combined run; D3 import-isolation test passed. |
+| 2026-12-24 | Two failed crawler tests selected by node ID | Passed: 2 tests in isolation. |
+| 2026-12-24 | `npm run lint` from `frontend/` | Passed |
+| 2026-12-24 | `npm test -- --maxWorkers=1` from `frontend/` | Passed: 144 tests |
+| 2026-12-24 | `npm run build` from `frontend/` | Passed |
+| 2026-12-24 | Local Supabase migration/integration | Not run: Docker Desktop engine was unavailable; backend persistence tests use fakes. |
+
+Public/live crawl and deployment checks remain blocked until the robots.txt
+request path has DNS pinning or equivalent egress controls and D6 selects an
+approved staging host.

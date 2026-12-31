@@ -35,6 +35,7 @@ class ResearchOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.validate_evidence = AsyncMock(return_value={"validated": "fixture"})
         self.score_and_narrative = AsyncMock(return_value=make_profile())
         self.persist = AsyncMock(return_value=make_profile())
+        self.get_cached_profile = AsyncMock(return_value=None)
         return PipelineDependencies(
             validate_url=self.validate_url,
             crawl=self.crawl,
@@ -42,6 +43,7 @@ class ResearchOrchestratorTests(unittest.IsolatedAsyncioTestCase):
             validate_evidence=self.validate_evidence,
             score_and_narrative=self.score_and_narrative,
             persist=self.persist,
+            get_cached_profile=self.get_cached_profile,
         )
 
     async def test_mocked_pipeline_runs_every_stage_in_order(self) -> None:
@@ -56,6 +58,7 @@ class ResearchOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.stage, "complete")
         self.assertEqual(result.progress, 100)
         self.assertEqual(result.result, make_profile())
+        self.get_cached_profile.assert_awaited_once()
         self.assertEqual(
             [mock.await_count for mock in (
                 self.validate_url,
@@ -69,6 +72,52 @@ class ResearchOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.created_at.tzinfo, timezone.utc)
         self.assertLessEqual(result.created_at, datetime.now(timezone.utc))
+
+    async def test_fresh_cache_hit_skips_crawl_and_persists_a_new_job_result(self) -> None:
+        dependencies = self.make_dependencies()
+        dependencies.get_cached_profile.return_value = make_profile()
+        dependencies.validate_url.return_value = ValidatedURL(
+            normalized_url="https://example.com/catalog",
+            hostname="example.com",
+            port=443,
+            resolved_addresses=("93.184.216.34",),
+        )
+        orchestrator = ResearchOrchestrator(dependencies)
+        observed_stages: list[str] = []
+
+        async def record_stage(stage: str) -> None:
+            observed_stages.append(stage)
+
+        result = await orchestrator.run(
+            ResearchRequest(store_url="https://example.com/catalog"),
+            job_id="new-cached-job",
+            on_stage=record_stage,
+        )
+
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(result.job_id, "new-cached-job")
+        self.assertEqual(observed_stages, ["validate", "persist"])
+        dependencies.crawl.assert_not_awaited()
+        dependencies.extract.assert_not_awaited()
+        dependencies.persist.assert_awaited_once_with(
+            "new-cached-job",
+            make_profile().model_copy(
+                update={"input_url": "https://example.com/catalog"}
+            ),
+        )
+
+    async def test_force_refresh_bypasses_cache(self) -> None:
+        dependencies = self.make_dependencies()
+        dependencies.get_cached_profile.return_value = make_profile()
+        orchestrator = ResearchOrchestrator(dependencies)
+
+        result = await orchestrator.run(
+            ResearchRequest(store_url="https://example.com", force_refresh=True)
+        )
+
+        self.assertEqual(result.status, "succeeded")
+        dependencies.get_cached_profile.assert_not_awaited()
+        dependencies.crawl.assert_awaited_once()
 
     async def test_url_guard_rejection_returns_schema_valid_blocked_job(self) -> None:
         dependencies = self.make_dependencies()

@@ -54,7 +54,7 @@ export default function ExportsReportsPage({ profile: propProfile, onDownloadJso
             <div>
               <h3 className="report-export-card__title">JSON Profile</h3>
               <p className="report-export-card__desc">
-                Full structured data payload including all evidence records and status flags.
+                Download the persisted profile payload, including evidence records and status flags.
               </p>
             </div>
             <span className="badge badge--found">Ready</span>
@@ -79,13 +79,13 @@ export default function ExportsReportsPage({ profile: propProfile, onDownloadJso
                 Multi-tab workbook containing store basics, products, tech signals, and contacts.
               </p>
             </div>
-            <span className="badge badge--not-observed">Week 3 / D1 Route</span>
+            <span className="badge badge--not-observed">Pending D5 report service</span>
           </div>
           <button
             type="button"
             className="button button--secondary"
             disabled
-            title="Excel generation will be available via DEV1 export route in Week 3."
+            title="Excel export will be enabled after the D5 report-service handoff is verified."
           >
             <IconDownload size={14} />
             <span>Export Excel</span>
@@ -101,13 +101,13 @@ export default function ExportsReportsPage({ profile: propProfile, onDownloadJso
                 Formatted one-pager with store summary, marketing gaps, and evidence links.
               </p>
             </div>
-            <span className="badge badge--not-observed">Week 3 / D1 Route</span>
+            <span className="badge badge--not-observed">Pending D5 report service</span>
           </div>
           <button
             type="button"
             className="button button--secondary"
             disabled
-            title="PDF generation will be available via DEV1 export route in Week 3."
+            title="PDF export will be enabled after the D5 report-service handoff is verified."
           >
             <IconDownload size={14} />
             <span>Export PDF</span>

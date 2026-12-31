@@ -18,6 +18,7 @@ export function ResearchProvider({ children }) {
   const [loading, setLoading] = useState(false);
   const [researchStatus, setResearchStatus] = useState('idle');
   const [result, setResult] = useState(null);
+  const [currentJobId, setCurrentJobId] = useState(null);
 
   const handleSearch = useCallback(
     async (e, query, validationOverride) => {
@@ -30,12 +31,14 @@ export function ResearchProvider({ children }) {
       if (!validation.isValid) {
         setError(validation.error);
         setResult(null);
+        setCurrentJobId(null);
         setResearchStatus('idle');
         return;
       }
 
       setError('');
       setResult(null);
+      setCurrentJobId(null);
       setLoading(true);
       setResearchStatus('validating');
 
@@ -101,6 +104,7 @@ export function ResearchProvider({ children }) {
           if (!queued?.job_id) {
             throw new Error('The server did not return a research job ID.');
           }
+          setCurrentJobId(queued.job_id);
           setResearchStatus(queued.status || 'queued');
           const completed = await pollResearchJob(queued.job_id, setResearchStatus);
           if (completed.status === 'succeeded') {
@@ -156,22 +160,42 @@ export function ResearchProvider({ children }) {
     setStoreInput('');
     setError('');
     setResult(null);
+    setCurrentJobId(null);
     setResearchStatus('idle');
   }, []);
 
-  const handleDownloadJson = useCallback(() => {
+  const handleDownloadJson = useCallback(async () => {
     if (!result) return;
-    const dataStr =
-      'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(result, null, 2));
-    const downloadAnchor = document.createElement('a');
-    const storeIdentifier = result.store?.name || result.base_url || 'store';
-    const filename = `${storeIdentifier.toLowerCase().replace(/[^a-z0-9]/g, '_')}_profile.json`;
-    downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', filename);
-    document.body.appendChild(downloadAnchor);
-    downloadAnchor.click();
-    downloadAnchor.remove();
-  }, [result]);
+    try {
+      const exportData =
+        isApiConfigured && currentJobId
+          ? await apiRequest(
+              `/api/v1/jobs/${encodeURIComponent(currentJobId)}/export.json`
+            )
+          : result;
+      const dataStr =
+        'data:application/json;charset=utf-8,' +
+        encodeURIComponent(JSON.stringify(exportData, null, 2));
+      const downloadAnchor = document.createElement('a');
+      const storeIdentifier =
+        exportData.domain ||
+        exportData.store?.name ||
+        exportData.base_url ||
+        'store';
+      const filename = `${storeIdentifier.toLowerCase().replace(/[^a-z0-9]/g, '_')}_profile.json`;
+      downloadAnchor.setAttribute('href', dataStr);
+      downloadAnchor.setAttribute('download', filename);
+      document.body.appendChild(downloadAnchor);
+      downloadAnchor.click();
+      downloadAnchor.remove();
+    } catch (downloadError) {
+      setError(
+        downloadError instanceof Error
+          ? downloadError.message
+          : 'Unable to download the research profile.'
+      );
+    }
+  }, [currentJobId, result]);
 
   const value = {
     theme,

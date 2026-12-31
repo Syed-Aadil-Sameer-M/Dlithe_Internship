@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen } from '@testing-library/react';
 import { ResearchProvider } from './ResearchContext.jsx';
 import useResearch from '../hooks/useResearch.js';
@@ -12,10 +12,11 @@ vi.mock('../services/api.js', () => ({
 import { apiRequest, pollResearchJob } from '../services/api.js';
 
 function TestConsumer() {
-  const { handleSearch, result, error, researchStatus } = useResearch();
+  const { handleSearch, handleDownloadJson, result, error, researchStatus } = useResearch();
   return (
     <div>
       <button onClick={(event) => handleSearch(event, 'example.com')}>Search</button>
+      <button onClick={handleDownloadJson}>Download JSON</button>
       <span data-testid="status">{researchStatus}</span>
       {error && <span data-testid="error">{error}</span>}
       {result && <span data-testid="result">{result.store?.name}</span>}
@@ -28,8 +29,12 @@ describe('ResearchContext live API flow', () => {
     vi.clearAllMocks();
   });
 
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('submits the backend contract and polls before rendering the result', async () => {
-    apiRequest.mockResolvedValue({ job_id: 'job-1', status: 'queued' });
+    apiRequest.mockResolvedValueOnce({ job_id: 'job-1', status: 'queued' });
     pollResearchJob.mockImplementation(async (jobId, onStatus) => {
       expect(jobId).toBe('job-1');
       onStatus('processing');
@@ -61,6 +66,25 @@ describe('ResearchContext live API flow', () => {
     expect(pollResearchJob).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('result')).toHaveTextContent('Example Store');
     expect(screen.getByTestId('status')).toHaveTextContent('succeeded');
+
+    const savedProfile = {
+      domain: 'example.com',
+      input_url: 'https://example.com',
+      name: 'Example Store',
+    };
+    apiRequest.mockResolvedValue(savedProfile);
+    const clickDownload = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'Download JSON' }).click();
+    });
+
+    expect(apiRequest).toHaveBeenLastCalledWith(
+      '/api/v1/jobs/job-1/export.json'
+    );
+    expect(clickDownload).toHaveBeenCalledOnce();
   });
 
   it('does not replace a live API failure with mock success data', async () => {

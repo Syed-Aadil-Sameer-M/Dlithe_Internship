@@ -16,6 +16,10 @@ API_ERROR_RESPONSES = {
         "model": ErrorResponse,
         "description": "The requested operation is invalid.",
     },
+    409: {
+        "model": ErrorResponse,
+        "description": "The requested export is not ready.",
+    },
     422: {
         "model": ErrorResponse,
         "description": "Request validation failed.",

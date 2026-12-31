@@ -5,11 +5,10 @@ from datetime import datetime, timezone
 from typing import Generic, Literal, TypeVar
 from uuid import uuid4
 
+from app.core.observability import log_event
 from app.models.api import ErrorResponse, JobStage, JobStatus, ResearchRequest, StoreProfile
 from app.repositories.supabase_repository import RepositoryError
 from app.services.url_guard import URLGuardError, ValidatedURL
-
-logger = logging.getLogger(__name__)
 
 TCrawlBundle = TypeVar("TCrawlBundle")
 TEvidence = TypeVar("TEvidence")
@@ -43,6 +42,9 @@ class PipelineDependencies(
     validate_evidence: Callable[[TEvidence], Awaitable[TValidatedEvidence]]
     score_and_narrative: Callable[[TValidatedEvidence], Awaitable[TAnalysis]]
     persist: Callable[[str, TAnalysis], Awaitable[StoreProfile]]
+    get_cached_profile: (
+        Callable[[ValidatedURL], Awaitable[StoreProfile | None]] | None
+    ) = None
 
 
 class ResearchOrchestrator(
@@ -71,22 +73,37 @@ class ResearchOrchestrator(
             if on_stage is not None:
                 await on_stage(stage)
             target = await self._dependencies.validate_url(request)
-            stage = "crawl"
-            if on_stage is not None:
-                await on_stage(stage)
-            crawl_bundle = await self._dependencies.crawl(target)
-            stage = "extract"
-            if on_stage is not None:
-                await on_stage(stage)
-            evidence = await self._dependencies.extract(crawl_bundle)
-            stage = "validate_evidence"
-            if on_stage is not None:
-                await on_stage(stage)
-            validated_evidence = await self._dependencies.validate_evidence(evidence)
-            stage = "score_and_narrative"
-            if on_stage is not None:
-                await on_stage(stage)
-            profile = await self._dependencies.score_and_narrative(validated_evidence)
+            profile = None
+            if (
+                not request.force_refresh
+                and self._dependencies.get_cached_profile is not None
+            ):
+                profile = await self._dependencies.get_cached_profile(target)
+                if profile is not None:
+                    profile = profile.model_copy(
+                        update={"input_url": target.normalized_url}
+                    )
+            if profile is None:
+                stage = "crawl"
+                if on_stage is not None:
+                    await on_stage(stage)
+                crawl_bundle = await self._dependencies.crawl(target)
+                stage = "extract"
+                if on_stage is not None:
+                    await on_stage(stage)
+                evidence = await self._dependencies.extract(crawl_bundle)
+                stage = "validate_evidence"
+                if on_stage is not None:
+                    await on_stage(stage)
+                validated_evidence = await self._dependencies.validate_evidence(
+                    evidence
+                )
+                stage = "score_and_narrative"
+                if on_stage is not None:
+                    await on_stage(stage)
+                profile = await self._dependencies.score_and_narrative(
+                    validated_evidence
+                )
             stage = "persist"
             if on_stage is not None:
                 await on_stage(stage)
@@ -127,11 +144,14 @@ class ResearchOrchestrator(
                 "stage_timeout",
                 "The research stage exceeded its time limit.",
             )
-        except Exception as error:
-            logger.error(
-                "Research pipeline failed at stage=%s error_type=%s",
-                stage,
-                type(error).__name__,
+        except Exception:
+            log_event(
+                logging.ERROR,
+                "research_pipeline_failed",
+                job_id=job_id,
+                stage=stage,
+                outcome="error",
+                error_code="internal_pipeline_error",
             )
             return self._failed(
                 job_id,
@@ -163,7 +183,14 @@ class ResearchOrchestrator(
     ) -> JobStatus:
         if status not in {"blocked", "unavailable", "failed"}:
             raise ValueError(f"Invalid terminal job status: {status}")
-        logger.warning("Research job failed at stage=%s code=%s", stage, code)
+        log_event(
+            logging.WARNING,
+            "research_job_failed",
+            job_id=job_id,
+            stage=stage,
+            outcome=status,
+            error_code=code,
+        )
         now = datetime.now(timezone.utc)
         return JobStatus(
             job_id=job_id,
