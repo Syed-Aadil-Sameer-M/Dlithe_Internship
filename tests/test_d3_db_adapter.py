@@ -35,8 +35,18 @@ from scraper_detection import (
     extract_store_data,
     map_extraction_result_to_db,
 )
-from scraper_detection.detection.platform_detector import PlatformDetectionResult
+from scraper_detection.detection.platform_detector import (
+    PLATFORM_FIELD_KEY,
+    PlatformDetectionResult,
+)
+from scraper_detection.extraction import (
+    SUPPORTED_CONTACT_FIELDS,
+    SUPPORTED_OBSERVATION_FIELDS,
+    SUPPORTED_STATISTICS_FIELDS,
+    SUPPORTED_STORE_FIELDS,
+)
 from scraper_detection.extraction.contact_social_extractor import ExtractedContactSocial
+from scraper_detection.extraction.observation_extractor import ExtractedObservations
 from scraper_detection.extraction.store_extractor import ExtractedStoreDetails
 
 
@@ -810,3 +820,154 @@ def test_multiple_crawl_records_preserve_distinct_source_urls():
         "https://multi-url.com/",
         "https://multi-url.com/pages/contact",
     ]
+
+
+def test_field_map_keys_match_supported_and_emitted_dev3_fields():
+    """All D3_TO_D1_FIELD_MAP keys match supported emitted DEV3 EvidenceRecord fields and valid DB columns."""
+    supported_emitted_fields = (
+        {PLATFORM_FIELD_KEY}
+        | set(SUPPORTED_STORE_FIELDS)
+        | set(SUPPORTED_CONTACT_FIELDS)
+        | set(SUPPORTED_OBSERVATION_FIELDS)
+        | set(SUPPORTED_STATISTICS_FIELDS)
+    )
+
+    assert set(D3_TO_D1_FIELD_MAP.keys()).issubset(supported_emitted_fields)
+    # Derived columns are computed in map_result() rather than emitted as EvidenceRecord fields
+    assert "platform_confidence" not in D3_TO_D1_FIELD_MAP
+    assert "platform_evidence" not in D3_TO_D1_FIELD_MAP
+    # store.about_text is intentionally evidence-only (no stores/store_profiles column)
+    assert "store.about_text" not in D3_TO_D1_FIELD_MAP
+
+    bundle = CrawlBundle(
+        base_url="https://fieldmap-check.com",
+        records=[
+            CrawlRecord(
+                canonical_url="https://fieldmap-check.com/",
+                source_url="https://fieldmap-check.com/",
+                page_type=PageType.HOMEPAGE,
+                access_state=AccessState.ACCESSIBLE,
+                rendered_html=(
+                    "<!DOCTYPE html><html><head>"
+                    "<title>Cedar Supply | Outdoor Gear</title>"
+                    "<meta name='category' content='outdoor gear'>"
+                    "<meta name='shopify-digital-wallet' content='/1'>"
+                    "<script src='https://cdn.shopify.com/s/files/1/theme.js'></script>"
+                    "</head><body>"
+                    "<footer>120 Pine Rd, Seattle, WA, USA</footer>"
+                    "<p>About us: Cedar Supply crafts trail packs in Seattle.</p>"
+                    "<a href='mailto:support@fieldmap-check.com'>Email</a>"
+                    "<p>Save 10% with code TRAIL10</p>"
+                    "</body></html>"
+                ),
+                visible_text="Cedar Supply crafts trail packs in Seattle. Save 10% with code TRAIL10.",
+                observation_metadata=ObservationMetadata(
+                    newsletter_form=TriState.OBSERVED,
+                    email_input=TriState.OBSERVED,
+                    promotional_popup=TriState.OBSERVED,
+                ),
+            ),
+        ],
+    )
+
+    result = extract_store_data(bundle)
+    emitted_fields = {ev.field for ev in result.evidence_records}
+    # Every mapped key is genuinely emitted by the pipeline, and every emitted field
+    # except evidence-only store.about_text has an explicit DB column destination.
+    assert set(D3_TO_D1_FIELD_MAP.keys()) == (emitted_fields - {"store.about_text"})
+
+    payload = map_extraction_result_to_db(result, crawl_bundle=bundle)
+    payload_tables = payload.to_dict()
+
+    for field_key, (table_name, col_name) in D3_TO_D1_FIELD_MAP.items():
+        assert table_name in {"stores", "store_profiles"}
+        assert col_name in payload_tables[table_name], (
+            f"Target {table_name}.{col_name} for '{field_key}' missing from payload"
+        )
+
+    # Verify store.name and category resolve via their mapped destinations
+    assert D3_TO_D1_FIELD_MAP["store.name"] == ("stores", "name")
+    assert D3_TO_D1_FIELD_MAP["category"] == ("stores", "category")
+    name_ev = result.get_evidence("store.name")
+    cat_ev = result.get_evidence("category")
+    assert name_ev is not None and name_ev.status == EvidenceStatus.FOUND
+    assert cat_ev is not None and cat_ev.status == EvidenceStatus.FOUND
+    assert payload.stores.name == name_ev.value
+    assert payload.stores.category == cat_ev.value
+
+    # Derived platform columns and evidence-only store.about_text stay intact
+    assert payload.stores.platform == "shopify"
+    assert payload.stores.platform_confidence in {"high", "medium", "low"}
+    assert payload.stores.platform_evidence is not None
+    about_ev = result.get_evidence("store.about_text")
+    assert about_ev is not None
+    assert about_ev in payload.evidence_records
+    assert "about_text" not in payload_tables["stores"]
+    assert "about_text" not in payload_tables["store_profiles"]
+
+
+def test_unknown_and_unmapped_fields_handled_safely_by_db_mapper():
+    """Unsupported or evidence-only fields never crash map_result() or invent DB columns."""
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    unknown_ev = EvidenceRecord(
+        field="custom.unmapped_metric",
+        value="raw-value",
+        status=EvidenceStatus.UNVERIFIED,
+        source_url="",
+        observed_at=now,
+        method=EvidenceMethod.REGEX,
+        confidence=0.45,
+    )
+    about_ev = EvidenceRecord(
+        field="store.about_text",
+        value="Founded in Portland",
+        status=EvidenceStatus.FOUND,
+        source_url="https://unknown-field-shop.com/about",
+        observed_at=now,
+        method=EvidenceMethod.DOM,
+        confidence=0.80,
+    )
+    plat_ev = EvidenceRecord(
+        field=PLATFORM_FIELD_KEY,
+        value=None,
+        status=EvidenceStatus.UNVERIFIED,
+        source_url="https://unknown-field-shop.com/",
+        observed_at=now,
+        method=EvidenceMethod.DOM,
+        confidence=0.50,
+    )
+
+    synthetic = StoreExtractionResult(
+        base_url="https://unknown-field-shop.com",
+        records_analyzed=1,
+        platform=PlatformDetectionResult(evidence=plat_ev, platform=None),
+        store=ExtractedStoreDetails(
+            records={
+                "store.about_text": about_ev,
+                "custom.extra_store_key": unknown_ev,
+            }
+        ),
+        contact_social=ExtractedContactSocial(records={"custom.extra_contact": unknown_ev}),
+        products=[],
+        observations=ExtractedObservations(records={"custom.extra_obs": unknown_ev}),
+        evidence_records=[plat_ev, about_ev, unknown_ev],
+    )
+
+    payload = map_extraction_result_to_db(synthetic)
+    payload_dict = payload.to_dict()
+
+    # Derived platform columns still map conservatively without raising
+    assert payload.stores.platform == "unknown"
+    assert payload.stores.platform_confidence == "low"
+    assert payload.stores.platform_evidence is None
+
+    # No invented columns appear on DB row dicts
+    assert "unmapped_metric" not in payload_dict["stores"]
+    assert "unmapped_metric" not in payload_dict["store_profiles"]
+    assert "about_text" not in payload_dict["stores"]
+    assert "about_text" not in payload_dict["store_profiles"]
+
+    # Unknown and evidence-only records remain preserved in payload.evidence_records with resolved source_url
+    preserved = {ev.field: ev for ev in payload.evidence_records}
+    assert preserved["custom.unmapped_metric"].source_url == "https://unknown-field-shop.com"
+    assert preserved["store.about_text"].source_url == "https://unknown-field-shop.com/about"

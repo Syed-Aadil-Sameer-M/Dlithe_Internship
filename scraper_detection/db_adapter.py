@@ -22,23 +22,27 @@ from scraper_detection.schemas.evidence import (
     status_to_db_value,
 )
 
-# Canonical D3 logical field -> D1 (table, column) mapping reference
+# Canonical D3 emitted EvidenceRecord.field -> D1 (table, column) mapping reference.
+# Derived platform columns (`platform_confidence`, `platform_evidence`) are computed in
+# `D1DatabaseMapper.map_result()` from `result.platform` rather than emitted as separate
+# EvidenceRecord fields. `store.about_text` is intentionally evidence-only with no dedicated
+# `stores` or `store_profiles` column and stays in `payload.evidence_records`.
 D3_TO_D1_FIELD_MAP: dict[str, tuple[str, str]] = {
-    "store.country": ("stores", "country_code"),
-    "technology.ecommerce_platform": ("stores", "platform"),
-    "platform_confidence": ("stores", "platform_confidence"),
-    "platform_evidence": ("stores", "platform_evidence"),
-    "catalog.product_count": ("store_profiles", "product_count_estimate"),
-    "catalog.price_min": ("store_profiles", "price_min"),
-    "catalog.price_max": ("store_profiles", "price_max"),
-    "catalog.currency": ("store_profiles", "price_currency"),
-    "signup.email": ("store_profiles", "has_email_popup"),
-    "signup.sms": ("store_profiles", "has_sms_optin"),
-    "promotion.discount_offer": ("store_profiles", "has_discount_offer"),
-    "promotion.discount_text": ("store_profiles", "discount_text_sample"),
-    "contact.email": ("store_profiles", "contact_email"),
-    "contact.name": ("store_profiles", "contact_name"),
-    "contact.phone": ("store_profiles", "contact_phone"),
+    "platform": ("stores", "platform"),
+    "store.name": ("stores", "name"),
+    "country_code": ("stores", "country_code"),
+    "category": ("stores", "category"),
+    "product_count_estimate": ("store_profiles", "product_count_estimate"),
+    "price_min": ("store_profiles", "price_min"),
+    "price_max": ("store_profiles", "price_max"),
+    "price_currency": ("store_profiles", "price_currency"),
+    "has_email_popup": ("store_profiles", "has_email_popup"),
+    "has_sms_optin": ("store_profiles", "has_sms_optin"),
+    "has_discount_offer": ("store_profiles", "has_discount_offer"),
+    "discount_text_sample": ("store_profiles", "discount_text_sample"),
+    "contact_email": ("store_profiles", "contact_email"),
+    "contact_name": ("store_profiles", "contact_name"),
+    "contact_phone": ("store_profiles", "contact_phone"),
 }
 
 ALLOWED_DB_PLATFORMS: frozenset[str] = frozenset({
