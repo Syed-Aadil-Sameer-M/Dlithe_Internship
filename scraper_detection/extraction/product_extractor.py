@@ -93,6 +93,8 @@ class JSONLDProductExtractor:
         observed_at: datetime | None = None,
         *,
         _soup: BeautifulSoup | None = None,
+        _json_ld_blocks: Sequence[Any] | None = None,
+        _json_ld_errors: Sequence[str] | None = None,
     ) -> list[ExtractedProduct]:
         """Parse HTML, locate all application/ld+json scripts, and extract products."""
         self.last_parse_errors = []
@@ -102,13 +104,20 @@ class JSONLDProductExtractor:
         if observed_at is None:
             observed_at = datetime.now(timezone.utc)
 
-        soup = _soup if _soup is not None else BeautifulSoup(html, "html.parser")
-        parsed_blocks = parse_json_ld_blocks(
-            soup,
-            stage="product_json_ld",
-            source_url=source_url,
-            parse_errors_out=self.last_parse_errors,
-        )
+        if _json_ld_blocks is not None:
+            parsed_blocks = _json_ld_blocks
+            for err_msg in _json_ld_errors or ():
+                self.last_parse_errors.append(
+                    {"stage": "product_json_ld", "source_url": source_url, "error": err_msg}
+                )
+        else:
+            soup = _soup if _soup is not None else BeautifulSoup(html, "html.parser")
+            parsed_blocks = parse_json_ld_blocks(
+                soup,
+                stage="product_json_ld",
+                source_url=source_url,
+                parse_errors_out=self.last_parse_errors,
+            )
 
         extracted_products: list[ExtractedProduct] = []
         for parsed_json in parsed_blocks:
@@ -131,6 +140,8 @@ class JSONLDProductExtractor:
         allowed_page_types: Sequence[Any] | None = None,
         *,
         _soup: BeautifulSoup | None = None,
+        _json_ld_blocks: Sequence[Any] | None = None,
+        _json_ld_errors: Sequence[str] | None = None,
     ) -> list[ExtractedProduct]:
         """Extract products from a D2 CrawlRecord or dict.
 
@@ -172,6 +183,8 @@ class JSONLDProductExtractor:
             source_url=source_url,
             observed_at=observed_at,
             _soup=_soup,
+            _json_ld_blocks=_json_ld_blocks,
+            _json_ld_errors=_json_ld_errors,
         )
 
     def _deduplicate_products(
@@ -482,10 +495,19 @@ class JSONLDProductExtractor:
             return None
         if isinstance(val, (int, float)):
             fval = float(val)
-            return fval if math.isfinite(fval) else None
+            if not math.isfinite(fval) or fval < 0:
+                return None
+            return 0.0 if fval == 0 else fval
         if isinstance(val, str):
-            match = re.search(r"\d+(?:[.,]\d+)*", val.strip())
+            stripped = val.strip()
+            match = re.search(r"\d+(?:[.,]\d+)*", stripped)
             if not match:
+                return None
+            prefix = stripped[: match.start()]
+            # Reject unary negative signs before the number or its currency token
+            # (e.g. "-5", "-$5.00", "$-5.00", "-₹500", "€-10.00") while leaving
+            # range strings such as "10 - 20" intact.
+            if re.search(r"(?<!\d)[-\u2212]\s*(?:[^\d\s\-\u2212]{1,5}\s*)?$", prefix):
                 return None
             num_str = match.group(0)
             if "." in num_str and "," in num_str:
@@ -501,7 +523,9 @@ class JSONLDProductExtractor:
                     num_str = num_str.replace(",", "")
             try:
                 fval = float(num_str)
-                return fval if math.isfinite(fval) else None
+                if not math.isfinite(fval) or fval < 0:
+                    return None
+                return 0.0 if fval == 0 else fval
             except (ValueError, OverflowError):
                 return None
         return None

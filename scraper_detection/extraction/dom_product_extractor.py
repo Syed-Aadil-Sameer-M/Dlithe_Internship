@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Sequence
 
+import soupsieve
 from bs4 import BeautifulSoup, Tag
 
 from scraper_detection._html_utils import (
@@ -178,6 +179,50 @@ def parse_clean_float(num_str: str) -> float | None:
         return None
 
 
+_TOKEN_PATTERN = (
+    r"(?:₹|INR|Rs\.?|CAD|C\$|AUD|A\$|NZD|NZ\$|USD|\$|EUR|€|GBP|£|JPY|¥|"
+    r"kr\.?|zł|ft|kč|r\$|pts|fr\.?|¤)"
+)
+_CURRENCY_TOKEN_RE = re.compile(_TOKEN_PATTERN, flags=re.IGNORECASE)
+_ADJACENT_PRICE_RE = re.compile(
+    rf"{_TOKEN_PATTERN}\s*(?P<neg>[-\u2212])?\s*([0-9][0-9\.,\s]*)",
+    flags=re.IGNORECASE,
+)
+_REV_ADJACENT_PRICE_RE = re.compile(
+    rf"([0-9][0-9\.,\s]*)\s*{_TOKEN_PATTERN}",
+    flags=re.IGNORECASE,
+)
+_FALLBACK_PRICE_NUMBER_RE = re.compile(r"\b([0-9]+(?:[\.,][0-9]+)*)\b(?!\s*%)")
+_TRAILING_PRICE_STRIP_RE = re.compile(
+    r"(?:₹|INR|Rs\.?|\$|USD|€|EUR|£|GBP|¥|JPY|kr\.?|¤)\s*[0-9][0-9\.,\s]*$",
+    flags=re.IGNORECASE,
+)
+_PURE_PRICE_TITLE_RE = re.compile(r"^[₹\$€£0-9\.,\s]+$")
+_FALLBACK_CARD_PRICE_RE = re.compile(
+    r"(?:₹|INR|Rs\.?|\$|USD|€|EUR|£|GBP|¥|JPY|kr\.?|¤)\s*[0-9][0-9\.,\s]*",
+    flags=re.IGNORECASE,
+)
+
+_COMPILED_TITLE_SELECTORS: tuple[Any, ...] = tuple(soupsieve.compile(s) for s in TITLE_SELECTORS)
+_COMPILED_PRICE_SELECTORS: tuple[Any, ...] = tuple(soupsieve.compile(s) for s in PRICE_SELECTORS)
+_COMPILED_PRICE_COMBINED = soupsieve.compile(", ".join(PRICE_SELECTORS))
+_COMPILED_DEL_PRICE_SELECTOR = soupsieve.compile(
+    '[class*="old"], [class*="regular-price"], [class*="original-price"], [class*="compare"], [class*="was"]'
+)
+_COMPILED_SALE_PRICE_SELECTOR = soupsieve.compile(
+    '[class*="sale-price"], [class*="current-price"], [class*="special-price"], [class*="now"]'
+)
+
+
+def _is_unary_minus_prefix(clean_text: str, pos: int) -> bool:
+    prefix = clean_text[:pos].rstrip()
+    if not prefix or prefix[-1] not in ("-", "\u2212"):
+        return False
+    before_minus = prefix[:-1].rstrip()
+    # A digit before the minus indicates a range separator (e.g. "10 - 20").
+    return not (before_minus and before_minus[-1].isdigit())
+
+
 def normalize_price_and_currency(
     price_text: str | None,
     page_currency: str | None = None,
@@ -197,11 +242,7 @@ def normalize_price_and_currency(
     currency_status = EvidenceStatus.NOT_OBSERVED
 
     # 1. Match symbol or explicit currency token
-    token_pattern = (
-        r"(?:₹|INR|Rs\.?|CAD|C\$|AUD|A\$|NZD|NZ\$|USD|\$|EUR|€|GBP|£|JPY|¥|"
-        r"kr\.?|zł|ft|kč|r\$|pts|fr\.?|¤)"
-    )
-    currency_match = re.search(token_pattern, clean_text, flags=re.IGNORECASE)
+    currency_match = _CURRENCY_TOKEN_RE.search(clean_text)
 
     raw_token = currency_match.group(0) if currency_match else None
 
@@ -232,34 +273,33 @@ def normalize_price_and_currency(
     # 3. Extract numeric price value
     # Filter out percentages (e.g. '20%') or quantities (e.g. '2 items')
     # Prioritize numbers adjacent to currency symbols
-    adjacent_pattern = (
-        r"(?:₹|INR|Rs\.?|CAD|C\$|AUD|A\$|NZD|NZ\$|USD|\$|EUR|€|GBP|£|JPY|¥|"
-        r"kr\.?|zł|ft|kč|r\$|pts|fr\.?|¤)\s*([0-9][0-9\.,\s]*)"
-    )
-    rev_adjacent_pattern = (
-        r"([0-9][0-9\.,\s]*)\s*(?:₹|INR|Rs\.?|CAD|C\$|AUD|A\$|NZD|NZ\$|USD|\$|"
-        r"EUR|€|GBP|£|JPY|¥|kr\.?|zł|ft|kč|r\$|pts|fr\.?|¤)"
-    )
-
     numeric_val: float | None = None
 
-    adj_match = re.search(adjacent_pattern, clean_text, flags=re.IGNORECASE)
+    adj_match = _ADJACENT_PRICE_RE.search(clean_text)
     if adj_match:
-        numeric_val = parse_clean_float(adj_match.group(1))
+        if adj_match.group("neg") or _is_unary_minus_prefix(clean_text, adj_match.start()):
+            return None, detected_currency, currency_status
+        numeric_val = parse_clean_float(adj_match.group(2))
 
     if numeric_val is None:
-        rev_match = re.search(rev_adjacent_pattern, clean_text, flags=re.IGNORECASE)
+        rev_match = _REV_ADJACENT_PRICE_RE.search(clean_text)
         if rev_match:
+            if _is_unary_minus_prefix(clean_text, rev_match.start()):
+                return None, detected_currency, currency_status
             numeric_val = parse_clean_float(rev_match.group(1))
 
     # Fallback: scan for any clean price number not followed by '%'
     if numeric_val is None:
-        number_tokens = re.finditer(r"\b([0-9]+(?:[\.,][0-9]+)*)\b(?!\s*%)", clean_text)
-        for m in number_tokens:
+        for m in _FALLBACK_PRICE_NUMBER_RE.finditer(clean_text):
+            if _is_unary_minus_prefix(clean_text, m.start()):
+                return None, detected_currency, currency_status
             cand = parse_clean_float(m.group(1))
             if cand is not None:
                 numeric_val = cand
                 break
+
+    if numeric_val is not None and numeric_val < 0:
+        return None, detected_currency, currency_status
 
     return numeric_val, detected_currency, currency_status
 
@@ -291,6 +331,7 @@ class DOMProductExtractor:
         page_type: str | None = None,
         *,
         _soup: BeautifulSoup | None = None,
+        _dom_index: Any = None,
     ) -> list[ExtractedProduct]:
         """Extract product cards from rendered HTML string."""
         if not html or not html.strip():
@@ -302,12 +343,15 @@ class DOMProductExtractor:
         soup = _soup if _soup is not None else BeautifulSoup(html, "html.parser")
 
         # 1. Inspect page-level currency clues (meta tags or data attributes)
-        page_currency = self._extract_page_currency(soup)
+        page_currency = self._extract_page_currency(soup, _dom_index=_dom_index)
 
         page_type_norm = page_type.strip().lower() if isinstance(page_type, str) else None
 
-        # 2. Identify product card containers
-        cards = self._find_product_card_elements(soup)
+        # 2. Identify product card containers (collecting any title/price discovered)
+        card_hints: dict[int, tuple[str | None, Tag | None, str | None]] = {}
+        cards = self._find_product_card_elements(
+            soup, _dom_index=_dom_index, _hints_out=card_hints
+        )
 
         # 3. Extract products from each identified card
         products: list[ExtractedProduct] = []
@@ -317,6 +361,7 @@ class DOMProductExtractor:
                 source_url=source_url,
                 observed_at=observed_at,
                 page_currency=page_currency,
+                _card_hint=card_hints.get(id(card)),
             )
             if product:
                 products.append(product)
@@ -342,6 +387,7 @@ class DOMProductExtractor:
                 observed_at=observed_at,
                 page_currency=page_currency,
                 page_type=page_type,
+                _dom_index=_dom_index,
             )
             if single_product:
                 products.append(single_product)
@@ -408,6 +454,7 @@ class DOMProductExtractor:
         allowed_page_types: Sequence[str | Enum] | None = None,
         *,
         _soup: BeautifulSoup | None = None,
+        _dom_index: Any = None,
     ) -> list[ExtractedProduct]:
         """Extract products from a D2 CrawlRecord object, dict, or compatible duck-type.
 
@@ -451,10 +498,32 @@ class DOMProductExtractor:
             observed_at=observed_at,
             page_type=page_type_str,
             _soup=_soup,
+            _dom_index=_dom_index,
         )
 
-    def _extract_page_currency(self, soup: BeautifulSoup) -> str | None:
+    def _extract_page_currency(
+        self,
+        soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+    ) -> str | None:
         """Inspect page-level meta tags or root attributes for confirmed currency."""
+        if _dom_index is not None:
+            for m in _dom_index.meta_tags:
+                itemprop = m.attrs.get("itemprop")
+                if itemprop and "pricecurrency" in str(itemprop).lower() and m.get("content"):
+                    return str(m["content"]).strip().upper()
+            for m in _dom_index.meta_tags:
+                prop = m.attrs.get("property")
+                if prop and "price:currency" in str(prop).lower() and m.get("content"):
+                    return str(m["content"]).strip().upper()
+            html_tag = soup.find("html")
+            if html_tag and html_tag.get("data-currency"):
+                return str(html_tag["data-currency"]).strip().upper()
+            if _dom_index.body_tag and _dom_index.body_tag.get("data-currency"):
+                return str(_dom_index.body_tag["data-currency"]).strip().upper()
+            return None
+
         # Check <meta itemprop="priceCurrency" content="...">
         meta_curr = soup.find(
             "meta",
@@ -479,19 +548,28 @@ class DOMProductExtractor:
 
         return None
 
-    def _find_product_card_elements(self, soup: BeautifulSoup) -> list[Tag]:
+    def _find_product_card_elements(
+        self,
+        soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+        _hints_out: dict[int, tuple[str | None, Tag | None, str | None]] | None = None,
+    ) -> list[Tag]:
         """Find candidate product card tags, deduplicating nested parents."""
         candidates: list[Tag] = []
 
-        # 1. Match against known card selectors in a single combined CSS pass
-        try:
-            candidates.extend(soup.select(", ".join(PRODUCT_CARD_SELECTORS)))
-        except Exception:
-            for sel in PRODUCT_CARD_SELECTORS:
-                try:
-                    candidates.extend(soup.select(sel))
-                except Exception:
-                    continue
+        # 1. Match against known card selectors (or single-pass DOM index)
+        if _dom_index is not None:
+            candidates.extend(_dom_index.product_card_candidates)
+        else:
+            try:
+                candidates.extend(soup.select(", ".join(PRODUCT_CARD_SELECTORS)))
+            except Exception:
+                for sel in PRODUCT_CARD_SELECTORS:
+                    try:
+                        candidates.extend(soup.select(sel))
+                    except Exception:
+                        continue
 
         # 2. Generic fallback: repeated items/cards containing a link AND a price
         if not candidates:
@@ -515,7 +593,7 @@ class DOMProductExtractor:
         outermost_cards: list[Tag] = []
         for card in unique_candidates:
             is_nested = any(id(parent) in seen_tags for parent in card.parents)
-            if not is_nested and self._card_has_product_evidence(card):
+            if not is_nested and self._card_has_product_evidence(card, _hints_out=_hints_out):
                 outermost_cards.append(card)
 
         return outermost_cards
@@ -529,16 +607,28 @@ class DOMProductExtractor:
         )
         return has_link and has_price
 
-    def _card_has_product_evidence(self, card: Tag) -> bool:
+    def _card_has_product_evidence(
+        self,
+        card: Tag,
+        *,
+        _hints_out: dict[int, tuple[str | None, Tag | None, str | None]] | None = None,
+    ) -> bool:
         """Verify element contains at least title, URL, or price."""
-        has_link = bool(card.find("a", href=True))
-        has_title = bool(self._extract_card_title(card))
-        has_price = bool(self._extract_card_price_text(card))
-        return has_link or has_title or has_price
+        if card.find("a", href=True):
+            return True
+        title, first_title_el = self._extract_card_title_and_el(card)
+        if title:
+            if _hints_out is not None:
+                _hints_out[id(card)] = (title, first_title_el, None)
+            return True
+        price_text = self._extract_card_price_text(card)
+        if _hints_out is not None:
+            _hints_out[id(card)] = (None, first_title_el, price_text)
+        return bool(price_text)
 
     def _clean_title_element_text(self, el: Tag) -> str:
         """Extract title text from element, skipping embedded price child tags or trailing price."""
-        price_children = el.select(", ".join(PRICE_SELECTORS))
+        price_children = _COMPILED_PRICE_COMBINED.select(el)
         if price_children:
             price_ids = frozenset(id(p_child) for p_child in price_children)
             raw_text = extract_text_excluding_tags(
@@ -551,24 +641,21 @@ class DOMProductExtractor:
 
         normalized = normalize_whitespace(raw_text)
         # Strip trailing currency price regex if unclosed HTML leaked price into title text
-        cleaned = re.sub(
-            r"(?:₹|INR|Rs\.?|\$|USD|€|EUR|£|GBP|¥|JPY|kr\.?|¤)\s*[0-9][0-9\.,\s]*$",
-            "",
-            normalized,
-            flags=re.IGNORECASE,
-        ).strip()
+        cleaned = _TRAILING_PRICE_STRIP_RE.sub("", normalized).strip()
         return cleaned if cleaned else normalized
 
-    def _extract_card_title(self, card: Tag) -> str | None:
-        """Extract and clean title from product card."""
-        # 1. Check title selectors
-        for sel in TITLE_SELECTORS:
+    def _extract_card_title_and_el(self, card: Tag) -> tuple[str | None, Tag | None]:
+        """Extract cleaned title plus the first TITLE_SELECTORS match element for URL lookup."""
+        first_title_el: Tag | None = None
+        for sel in _COMPILED_TITLE_SELECTORS:
             try:
-                el = card.select_one(sel)
+                el = sel.select_one(card)
                 if el:
+                    if first_title_el is None:
+                        first_title_el = el
                     text = self._clean_title_element_text(el)
                     if text and text.lower() not in IGNORED_TITLE_PHRASES:
-                        return text
+                        return text, first_title_el
             except Exception:
                 continue
 
@@ -577,29 +664,44 @@ class DOMProductExtractor:
             text = self._clean_title_element_text(a_tag)
             if text and text.lower() not in IGNORED_TITLE_PHRASES:
                 # Disregard pure price or numeric text
-                if not re.match(r"^[₹\$€£0-9\.,\s]+$", text):
-                    return text
+                if not _PURE_PRICE_TITLE_RE.match(text):
+                    return text, first_title_el
 
         # 3. Check image alt attribute
         img = card.find("img", alt=True)
         if img and img.get("alt"):
             alt_text = normalize_whitespace(img["alt"])
             if alt_text and alt_text.lower() not in IGNORED_TITLE_PHRASES:
-                return alt_text
+                return alt_text, first_title_el
 
-        return None
+        return None, first_title_el
 
-    def _extract_card_url(self, card: Tag, source_url: str) -> str | None:
+    def _extract_card_title(self, card: Tag) -> str | None:
+        """Extract and clean title from product card."""
+        title, _ = self._extract_card_title_and_el(card)
+        return title
+
+    def _extract_card_url(
+        self,
+        card: Tag,
+        source_url: str,
+        *,
+        _title_el: Tag | None = None,
+        _title_el_known: bool = False,
+    ) -> str | None:
         """Extract product URL from card and resolve relative URLs against source_url."""
         # 1. Prefer link wrapping the title
-        title_el = None
-        for sel in TITLE_SELECTORS:
-            try:
-                title_el = card.select_one(sel)
-                if title_el:
-                    break
-            except Exception:
-                continue
+        if _title_el_known:
+            title_el = _title_el
+        else:
+            title_el = None
+            for sel in _COMPILED_TITLE_SELECTORS:
+                try:
+                    title_el = sel.select_one(card)
+                    if title_el:
+                        break
+                except Exception:
+                    continue
 
         if title_el:
             if title_el.name == "a" and title_el.get("href"):
@@ -639,9 +741,9 @@ class DOMProductExtractor:
     def _extract_card_price_text(self, card: Tag) -> str | None:
         """Find the main visible price text inside card, avoiding was/strikethrough elements."""
         # 1. Check price selectors, skipping was/old/strikethrough elements
-        for sel in PRICE_SELECTORS:
+        for sel in _COMPILED_PRICE_SELECTORS:
             try:
-                matches = card.select(sel)
+                matches = sel.select(card)
                 for el in matches:
                     el_classes = (
                         " ".join(el.get("class", []))
@@ -660,11 +762,7 @@ class DOMProductExtractor:
 
         # 2. Fallback: search text of card for currency/price regex
         text = normalize_whitespace(card.get_text())
-        price_match = re.search(
-            r"(?:₹|INR|Rs\.?|\$|USD|€|EUR|£|GBP|¥|JPY|kr\.?|¤)\s*[0-9][0-9\.,\s]*",
-            text,
-            flags=re.IGNORECASE,
-        )
+        price_match = _FALLBACK_CARD_PRICE_RE.search(text)
         if price_match:
             return price_match.group(0)
 
@@ -676,10 +774,27 @@ class DOMProductExtractor:
         source_url: str,
         observed_at: datetime,
         page_currency: str | None = None,
+        *,
+        _card_hint: tuple[str | None, Tag | None, str | None] | None = None,
     ) -> ExtractedProduct | None:
         """Extract and build ExtractedProduct from a single card container."""
-        title = self._extract_card_title(card)
-        url = self._extract_card_url(card, source_url)
+        if _card_hint is not None:
+            title, title_el, cached_price_text = _card_hint
+            title_el_known = True
+            # If evidence check short-circuited via <a href>, extract title & title_el now
+            if title is None and title_el is None and cached_price_text is None:
+                title, title_el = self._extract_card_title_and_el(card)
+        else:
+            cached_price_text = None
+            title, title_el = self._extract_card_title_and_el(card)
+            title_el_known = True
+
+        url = self._extract_card_url(
+            card,
+            source_url,
+            _title_el=title_el,
+            _title_el_known=title_el_known,
+        )
 
         # Inspect prices: check for sale vs original/strikethrough prices
         orig_price: float | None = None
@@ -689,18 +804,14 @@ class DOMProductExtractor:
         currency_status = EvidenceStatus.NOT_OBSERVED
 
         # Check for strikethrough/old/was price elements
-        del_el = card.find(["del", "s", "strike"]) or card.select_one(
-            '[class*="old"], [class*="regular-price"], [class*="original-price"], [class*="compare"], [class*="was"]'
-        )
+        del_el = card.find(["del", "s", "strike"]) or _COMPILED_DEL_PRICE_SELECTOR.select_one(card)
         if del_el:
             del_text = normalize_whitespace(del_el.get_text())
             orig_p, orig_c, _ = normalize_price_and_currency(del_text, page_currency)
             orig_price = orig_p
 
         # Check for sale/current price elements
-        sale_el = card.select_one(
-            '[class*="sale-price"], [class*="current-price"], [class*="special-price"], [class*="now"]'
-        )
+        sale_el = _COMPILED_SALE_PRICE_SELECTOR.select_one(card)
         if sale_el:
             sale_text = normalize_whitespace(sale_el.get_text())
             cur_p, cur_c, cur_stat = normalize_price_and_currency(sale_text, page_currency)
@@ -710,7 +821,11 @@ class DOMProductExtractor:
 
         # Fallback generic price extraction
         if current_price is None:
-            price_text = self._extract_card_price_text(card)
+            price_text = (
+                cached_price_text
+                if cached_price_text is not None
+                else self._extract_card_price_text(card)
+            )
             cur_p, cur_c, cur_stat = normalize_price_and_currency(price_text, page_currency)
             current_price = cur_p
             currency_val = cur_c
@@ -764,12 +879,17 @@ class DOMProductExtractor:
         observed_at: datetime,
         page_currency: str | None = None,
         page_type: str | None = None,
+        *,
+        _dom_index: Any = None,
     ) -> ExtractedProduct | None:
         """Extract a single product from product detail page elements when no cards exist."""
-        has_explicit_product_container = bool(
-            soup.find(attrs={"class": lambda c: c and any(k in c.lower() for k in ("product-single", "product-detail", "product-main"))})
-            or soup.find(attrs={"itemtype": lambda t: t and "schema.org/product" in t.lower()})
-        )
+        if _dom_index is not None:
+            has_explicit_product_container = _dom_index.has_explicit_product_container
+        else:
+            has_explicit_product_container = bool(
+                soup.find(attrs={"class": lambda c: c and any(k in c.lower() for k in ("product-single", "product-detail", "product-main"))})
+                or soup.find(attrs={"itemtype": lambda t: t and "schema.org/product" in t.lower()})
+            )
 
         is_product_route = bool(
             (page_type and page_type.lower() in ("product", "product_detail"))
@@ -777,11 +897,14 @@ class DOMProductExtractor:
         )
 
         # Find product container
-        container = (
-            soup.find("main")
-            or soup.find(attrs={"class": lambda c: c and any(k in c.lower() for k in ("product-single", "product-main", "product-info-main", "type-product"))})
-            or soup.find("body")
-        )
+        if _dom_index is not None:
+            container = _dom_index.main_tag or _dom_index.detail_container_alt or _dom_index.body_tag
+        else:
+            container = (
+                soup.find("main")
+                or soup.find(attrs={"class": lambda c: c and any(k in c.lower() for k in ("product-single", "product-main", "product-info-main", "type-product"))})
+                or soup.find("body")
+            )
         if not container or not isinstance(container, Tag):
             return None
 

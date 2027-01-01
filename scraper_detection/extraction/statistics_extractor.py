@@ -141,6 +141,7 @@ class ProductStatisticsExtractor:
         parse_errors: Sequence[Any] | None = None,
         *,
         _soups: dict[int, BeautifulSoup] | None = None,
+        _json_ld_blocks_by_record: dict[int, Sequence[Any]] | None = None,
     ) -> ProductStatistics:
         """Compute ProductStatistics and canonical EvidenceRecords without fabricating totals."""
         now = datetime.now(timezone.utc)
@@ -319,6 +320,7 @@ class ProductStatisticsExtractor:
             sample_size=sample_size,
             manifest=manifest,
             _soups=_soups,
+            _json_ld_blocks_by_record=_json_ld_blocks_by_record,
         )
 
         if auth_count is not None:
@@ -459,6 +461,7 @@ class ProductStatisticsExtractor:
         manifest: Any,
         *,
         _soups: dict[int, BeautifulSoup] | None = None,
+        _json_ld_blocks_by_record: dict[int, Sequence[Any]] | None = None,
     ) -> tuple[int | None, EvidenceMethod, str, float, bool]:
         """Detect explicit authoritative catalog count and verify against CrawlBundle.manifest.
 
@@ -498,11 +501,24 @@ class ProductStatisticsExtractor:
 
             is_full_catalog_page = self._is_full_catalog_url(rec_url)
             soup: BeautifulSoup | None = _soups.get(id(rec)) if _soups is not None else None
-            if soup is None and isinstance(html, str) and html.strip():
+            preparsed_blocks = (
+                _json_ld_blocks_by_record.get(id(rec))
+                if _json_ld_blocks_by_record is not None
+                else None
+            )
+            if soup is None and preparsed_blocks is None and isinstance(html, str) and html.strip():
                 soup = BeautifulSoup(html, "html.parser")
 
             # 1. JSON-LD CollectionPage / OfferCatalog / SearchResultsPage / full-catalog ItemList
-            if soup is not None:
+            if preparsed_blocks is not None:
+                for parsed in preparsed_blocks:
+                    for total, is_catalog_entity in self._extract_json_ld_totals(
+                        parsed, page_type_str, is_full_catalog_page
+                    ):
+                        candidates.append(
+                            (total, EvidenceMethod.JSON_LD, rec_url, 0.95, is_full_catalog_page or is_catalog_entity)
+                        )
+            elif soup is not None:
                 for script in soup.find_all(
                     "script",
                     type=lambda t: t and "application/ld+json" in t.lower(),

@@ -472,6 +472,7 @@ class ObservationExtractor:
         record: Any,
         *,
         _soup: BeautifulSoup | None = None,
+        _dom_index: Any = None,
     ) -> ExtractedObservations:
         """Extract observations from a D2 CrawlRecord object, dict, or duck-type."""
         now = datetime.now(timezone.utc)
@@ -540,7 +541,9 @@ class ObservationExtractor:
             return res_unavail
 
         # Available visible page evidence where appropriate
-        visible_evidence = self._extract_visible_page_evidence(record, obs_meta, _soup=_soup)
+        visible_evidence = self._extract_visible_page_evidence(
+            record, obs_meta, _soup=_soup, _dom_index=_dom_index
+        )
 
         res = self.extract_from_observation_metadata(
             observation_metadata=obs_meta,
@@ -566,6 +569,7 @@ class ObservationExtractor:
         manifest: Any = None,
         *,
         _soups: dict[int, BeautifulSoup] | None = None,
+        _dom_indices: dict[int, Any] | None = None,
     ) -> ExtractedObservations:
         """Aggregate observations across multiple CrawlRecords preserving positive evidence & scope."""
         now = datetime.now(timezone.utc)
@@ -616,7 +620,10 @@ class ObservationExtractor:
             if inaccessible_status is None:
                 has_accessible = True
                 rec_soup = _soups.get(id(rec)) if _soups is not None else None
-                ext_res = self.extract_from_crawl_record(rec, _soup=rec_soup)
+                rec_index = _dom_indices.get(id(rec)) if _dom_indices is not None else None
+                ext_res = self.extract_from_crawl_record(
+                    rec, _soup=rec_soup, _dom_index=rec_index
+                )
                 # Distinguish missing capture (all records UNAVAILABLE) from real observations
                 if all(r.status == EvidenceStatus.UNAVAILABLE for r in ext_res.records.values()):
                     has_unavailable = True
@@ -885,6 +892,7 @@ class ObservationExtractor:
         obs_meta: Any,
         *,
         _soup: BeautifulSoup | None = None,
+        _dom_index: Any = None,
     ) -> list[str]:
         """Extract visible promotional/discount evidence from CrawlRecord when appropriate."""
         snippets: list[str] = []
@@ -909,8 +917,12 @@ class ObservationExtractor:
         # 1. Inspect explicit popup / modal / announcement-banner elements in rendered_html
         if isinstance(rendered_html, str) and rendered_html.strip():
             try:
-                soup = _soup if _soup is not None else BeautifulSoup(rendered_html, "html.parser")
-                for el in soup.select(", ".join(POPUP_BANNER_SELECTORS)):
+                if _dom_index is not None:
+                    banner_elements = _dom_index.popup_banner_tags
+                else:
+                    soup = _soup if _soup is not None else BeautifulSoup(rendered_html, "html.parser")
+                    banner_elements = soup.select(", ".join(POPUP_BANNER_SELECTORS))
+                for el in banner_elements:
                     attrs_text = " ".join([
                         str(el.get("id") or ""),
                         " ".join(el.get("class") or []) if isinstance(el.get("class"), list) else str(el.get("class") or ""),

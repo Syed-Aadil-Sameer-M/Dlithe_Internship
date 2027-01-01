@@ -14,6 +14,7 @@ from enum import Enum
 from typing import Any, Iterable, Sequence
 from urllib.parse import urlparse
 
+import soupsieve
 from bs4 import BeautifulSoup, Tag
 
 from scraper_detection._html_utils import (
@@ -356,6 +357,26 @@ class ExtractedStoreDetails:
         return field_name in self.records
 
 
+_LOGO_SELECTORS_COMPILED: tuple[Any, ...] = tuple(
+    soupsieve.compile(s)
+    for s in (
+        '[class*="site-title"]',
+        '[class*="header__logo-text"]',
+        '[class*="brand-name"]',
+        '[class*="logo-text"]',
+        '[class*="navbar-brand"]',
+        "a.brand",
+        "a.logo",
+        ".site-header__logo",
+        ".site-logo",
+    )
+)
+_LOGO_IMG_COMPILED = soupsieve.compile(
+    'img[class*="logo"], [class*="logo"] img, img[alt*="logo" i], .brand img'
+)
+_BREADCRUMB_ITEMS_COMPILED = soupsieve.compile("li, a, span")
+
+
 class StoreExtractor:
     """Extracts public store name and About/Contact text deterministically using BeautifulSoup4."""
 
@@ -371,6 +392,7 @@ class StoreExtractor:
         page_type: str | None = None,
         *,
         _soup: BeautifulSoup | None = None,
+        _dom_index: Any = None,
     ) -> ExtractedStoreDetails:
         """Extract store name and public About/Contact text from HTML string."""
         self.last_parse_errors = []
@@ -381,29 +403,42 @@ class StoreExtractor:
             return self._build_empty_result(source_url, observed_at)
 
         soup = _soup if _soup is not None else BeautifulSoup(html, "html.parser")
-        json_ld_blocks = parse_json_ld_blocks(
-            soup,
-            stage="store_json_ld",
-            source_url=source_url,
-            parse_errors_out=self.last_parse_errors,
-        )
+        if _dom_index is not None:
+            json_ld_blocks = _dom_index.json_ld_blocks
+            for err_msg in _dom_index.json_ld_errors:
+                self.last_parse_errors.append(
+                    {"stage": "store_json_ld", "source_url": source_url, "error": err_msg}
+                )
+        else:
+            json_ld_blocks = parse_json_ld_blocks(
+                soup,
+                stage="store_json_ld",
+                source_url=source_url,
+                parse_errors_out=self.last_parse_errors,
+            )
 
         # 1. Extract Store Name
         store_name, name_method, name_conf = self._extract_store_name(
-            soup, source_url=source_url, json_ld_blocks=json_ld_blocks
+            soup, source_url=source_url, json_ld_blocks=json_ld_blocks, _dom_index=_dom_index
         )
 
         # 2. Extract Public About / Contact Text
-        about_text, about_method, about_conf = self._extract_about_text(soup, page_type=page_type)
+        about_text, about_method, about_conf = self._extract_about_text(
+            soup, page_type=page_type, _dom_index=_dom_index
+        )
 
         # 3. Extract Store Country (ISO 3166-1 alpha-2 when unambiguous)
         country_val, country_status, country_method, country_conf = self._extract_country(
-            soup, source_url=source_url, json_ld_blocks=json_ld_blocks
+            soup, source_url=source_url, json_ld_blocks=json_ld_blocks, _dom_index=_dom_index
         )
 
         # 4. Extract Store Category (from structured metadata / visible category / corroborated clues)
         cat_val, cat_status, cat_method, cat_conf = self._extract_category(
-            soup, store_name=store_name, about_text=about_text, json_ld_blocks=json_ld_blocks
+            soup,
+            store_name=store_name,
+            about_text=about_text,
+            json_ld_blocks=json_ld_blocks,
+            _dom_index=_dom_index,
         )
 
         records: dict[str, EvidenceRecord] = {}
@@ -481,6 +516,7 @@ class StoreExtractor:
         record: Any,
         *,
         _soup: BeautifulSoup | None = None,
+        _dom_index: Any = None,
     ) -> ExtractedStoreDetails:
         """Extract store details from a D2 CrawlRecord object, dict, or duck-type."""
         self.last_parse_errors = []
@@ -530,6 +566,7 @@ class StoreExtractor:
             observed_at=observed_at,
             page_type=page_type_str,
             _soup=_soup,
+            _dom_index=_dom_index,
         )
 
     def extract_from_crawl_records(
@@ -537,6 +574,7 @@ class StoreExtractor:
         records: Iterable[Any],
         *,
         _soups: dict[int, BeautifulSoup] | None = None,
+        _dom_indices: dict[int, Any] | None = None,
     ) -> ExtractedStoreDetails:
         """Aggregate store details across multiple crawled pages (e.g. CrawlBundle)."""
         combined_records: dict[str, EvidenceRecord] = {}
@@ -608,7 +646,10 @@ class StoreExtractor:
                 first_source_url = src
 
             rec_soup = _soups.get(id(rec)) if _soups is not None else None
-            extracted = self.extract_from_crawl_record(rec, _soup=rec_soup)
+            rec_index = _dom_indices.get(id(rec)) if _dom_indices is not None else None
+            extracted = self.extract_from_crawl_record(
+                rec, _soup=rec_soup, _dom_index=rec_index
+            )
             accumulated_parse_errors.extend(self.last_parse_errors)
             # Update store.name if not found yet or higher confidence
             if extracted.is_found("store.name"):
@@ -680,6 +721,8 @@ class StoreExtractor:
         soup: BeautifulSoup,
         source_url: str = "",
         json_ld_blocks: Sequence[Any] | None = None,
+        *,
+        _dom_index: Any = None,
     ) -> tuple[str | None, EvidenceMethod, float]:
         """Extract public store name using hierarchy: JSON-LD -> Meta -> Header/Logo -> Title."""
         # 1. JSON-LD Organization / WebSite
@@ -690,17 +733,17 @@ class StoreExtractor:
             return json_name, EvidenceMethod.JSON_LD, 0.95
 
         # 2. Meta tags: og:site_name, application-name
-        meta_name = self._extract_meta_name(soup)
+        meta_name = self._extract_meta_name(soup, _dom_index=_dom_index)
         if meta_name:
             return meta_name, EvidenceMethod.META, 0.90
 
         # 3. Header / Logo text
-        header_name = self._extract_header_logo_name(soup)
+        header_name = self._extract_header_logo_name(soup, _dom_index=_dom_index)
         if header_name:
             return header_name, EvidenceMethod.DOM, 0.85
 
         # 4. <title> tag
-        title_name = self._extract_title_name(soup)
+        title_name = self._extract_title_name(soup, _dom_index=_dom_index)
         if title_name:
             return title_name, EvidenceMethod.DOM, 0.80
 
@@ -759,8 +802,28 @@ class StoreExtractor:
                         names.append(clean_name)
         return names
 
-    def _extract_meta_name(self, soup: BeautifulSoup) -> str | None:
+    def _extract_meta_name(
+        self,
+        soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+    ) -> str | None:
         """Inspect meta tags for og:site_name or application-name."""
+        if _dom_index is not None:
+            for meta in _dom_index.meta_tags:
+                prop = meta.attrs.get("property")
+                if isinstance(prop, str) and prop.lower() == "og:site_name" and meta.get("content"):
+                    val = self._clean_whitespace(meta["content"])
+                    if val and not self._is_generic_noise(val):
+                        return val
+            for meta in _dom_index.meta_tags:
+                name_attr = meta.attrs.get("name")
+                if isinstance(name_attr, str) and name_attr.lower() == "application-name" and meta.get("content"):
+                    val = self._clean_whitespace(meta["content"])
+                    if val and not self._is_generic_noise(val):
+                        return val
+            return None
+
         # 1. og:site_name
         og_tag = soup.find(
             "meta",
@@ -783,32 +846,28 @@ class StoreExtractor:
 
         return None
 
-    def _extract_header_logo_name(self, soup: BeautifulSoup) -> str | None:
+    def _extract_header_logo_name(
+        self,
+        soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+    ) -> str | None:
         """Extract brand text from header/navbar or logo img alt."""
-        header = soup.find(["header", "nav"]) or soup
+        header = (
+            _dom_index.header_or_nav
+            if _dom_index is not None
+            else soup.find(["header", "nav"])
+        ) or soup
 
         # 1. Look for logo/brand text elements
-        logo_selectors = (
-            '[class*="site-title"]',
-            '[class*="header__logo-text"]',
-            '[class*="brand-name"]',
-            '[class*="logo-text"]',
-            '[class*="navbar-brand"]',
-            "a.brand",
-            "a.logo",
-            ".site-header__logo",
-            ".site-logo",
-        )
-        for sel in logo_selectors:
-            for el in header.select(sel):
+        for sel in _LOGO_SELECTORS_COMPILED:
+            for el in sel.select(header):
                 text = self._clean_whitespace(el.get_text())
                 if text and not self._is_generic_noise(text):
                     return text
 
         # 2. Look for logo img alt
-        logo_img = header.select_one(
-            'img[class*="logo"], [class*="logo"] img, img[alt*="logo" i], .brand img'
-        )
+        logo_img = _LOGO_IMG_COMPILED.select_one(header)
         if logo_img and logo_img.get("alt"):
             alt_text = self._clean_whitespace(logo_img["alt"])
             # Strip trailing/leading 'logo' (e.g. 'Acme Store Logo' -> 'Acme Store')
@@ -818,9 +877,14 @@ class StoreExtractor:
 
         return None
 
-    def _extract_title_name(self, soup: BeautifulSoup) -> str | None:
+    def _extract_title_name(
+        self,
+        soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+    ) -> str | None:
         """Extract store name from <title> tag by removing slogans and page qualifiers."""
-        title_tag = soup.find("title")
+        title_tag = _dom_index.title_tag if _dom_index is not None else soup.find("title")
         if not title_tag:
             return None
 
@@ -853,47 +917,79 @@ class StoreExtractor:
         self,
         soup: BeautifulSoup,
         page_type: str | None = None,
+        *,
+        _dom_index: Any = None,
     ) -> tuple[str | None, EvidenceMethod, float]:
         """Extract public About/Contact text from dedicated pages or sections."""
         is_about_page = bool(page_type and page_type.lower() in ("about", "contact"))
 
         # 1. Prioritize About-specific selectors
-        about_selectors = (
-            '[class*="about-us"]',
-            '[id*="about-us"]',
-            '[class*="our-story"]',
-            '[id*="our-story"]',
-            '[class*="about-content"]',
-            '[class*="about_text"]',
-            '[class*="about-section"]',
-        )
-        for sel in about_selectors:
-            el = soup.select_one(sel)
-            if el:
-                text = self._extract_clean_element_text(el)
-                if text and len(text) > 15:
-                    return text, EvidenceMethod.DOM, 0.95
+        if _dom_index is not None:
+            about_buckets = _dom_index.about_buckets
+            for key in (
+                "cls_about_us",
+                "id_about_us",
+                "cls_our_story",
+                "id_our_story",
+                "cls_about_content",
+                "cls_about_text",
+                "cls_about_section",
+            ):
+                bucket = about_buckets.get(key)
+                if bucket:
+                    text = self._extract_clean_element_text(bucket[0])
+                    if text and len(text) > 15:
+                        return text, EvidenceMethod.DOM, 0.95
+        else:
+            about_selectors = (
+                '[class*="about-us"]',
+                '[id*="about-us"]',
+                '[class*="our-story"]',
+                '[id*="our-story"]',
+                '[class*="about-content"]',
+                '[class*="about_text"]',
+                '[class*="about-section"]',
+            )
+            for sel in about_selectors:
+                el = soup.select_one(sel)
+                if el:
+                    text = self._extract_clean_element_text(el)
+                    if text and len(text) > 15:
+                        return text, EvidenceMethod.DOM, 0.95
 
         # 2. If on an About or Contact page, inspect main/article
         if is_about_page:
-            container = soup.find(["main", "article"]) or soup.find(attrs={"role": "main"})
+            container = (
+                (_dom_index.main_or_article or _dom_index.role_main)
+                if _dom_index is not None
+                else (soup.find(["main", "article"]) or soup.find(attrs={"role": "main"}))
+            )
             if container:
                 text = self._extract_clean_element_text(container)
                 if text and len(text) > 20:
                     return text, EvidenceMethod.DOM, 0.90
 
         # 3. Fallback to Contact section selectors
-        contact_selectors = (
-            '[class*="contact-info"]',
-            '[class*="contact-us"]',
-            '[class*="contact-details"]',
-        )
-        for sel in contact_selectors:
-            el = soup.select_one(sel)
-            if el:
-                text = self._extract_clean_element_text(el)
-                if text and len(text) > 15:
-                    return text, EvidenceMethod.DOM, 0.80
+        if _dom_index is not None:
+            about_buckets = _dom_index.about_buckets
+            for key in ("cls_contact_info", "cls_contact_us", "cls_contact_details"):
+                bucket = about_buckets.get(key)
+                if bucket:
+                    text = self._extract_clean_element_text(bucket[0])
+                    if text and len(text) > 15:
+                        return text, EvidenceMethod.DOM, 0.80
+        else:
+            contact_selectors = (
+                '[class*="contact-info"]',
+                '[class*="contact-us"]',
+                '[class*="contact-details"]',
+            )
+            for sel in contact_selectors:
+                el = soup.select_one(sel)
+                if el:
+                    text = self._extract_clean_element_text(el)
+                    if text and len(text) > 15:
+                        return text, EvidenceMethod.DOM, 0.80
 
         return None, EvidenceMethod.DOM, self.confidence
 
@@ -999,6 +1095,8 @@ class StoreExtractor:
         soup: BeautifulSoup,
         source_url: str = "",
         json_ld_blocks: Sequence[Any] | None = None,
+        *,
+        _dom_index: Any = None,
     ) -> tuple[str | None, EvidenceStatus, EvidenceMethod, float]:
         """Extract unambiguous ISO 3166-1 alpha-2 country code from verifiable evidence.
 
@@ -1022,7 +1120,9 @@ class StoreExtractor:
             signals.append((next(iter(json_countries)), EvidenceMethod.JSON_LD, 0.95))
 
         # 2. Geo / Business Country Meta Tags
-        meta_country, meta_ambiguous, meta_conflict = self._extract_meta_country(soup)
+        meta_country, meta_ambiguous, meta_conflict = self._extract_meta_country(
+            soup, _dom_index=_dom_index
+        )
         if meta_conflict:
             return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.META, 0.50
         if meta_ambiguous and not meta_country:
@@ -1032,7 +1132,7 @@ class StoreExtractor:
             signals.append((meta_country, EvidenceMethod.META, 0.90))
 
         # 3. Explicit <address> / footer contact address text (stronger than URL/ccTLD)
-        dom_countries = self._extract_dom_address_countries(soup)
+        dom_countries = self._extract_dom_address_countries(soup, _dom_index=_dom_index)
         if len(dom_countries) > 1:
             return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.DOM, 0.50
         if len(dom_countries) == 1:
@@ -1064,7 +1164,7 @@ class StoreExtractor:
         # 5. Structured single-country currency clue (weak clue ONLY -> UNVERIFIED, never FOUND).
         # Language tags (<html lang>, og:locale) are NEVER used to infer operating country.
         currency_clue_method = self._extract_weak_currency_country(
-            soup, json_ld_blocks=json_ld_blocks
+            soup, json_ld_blocks=json_ld_blocks, _dom_index=_dom_index
         )
         if currency_clue_method is not None:
             return None, EvidenceStatus.UNVERIFIED, currency_clue_method, 0.35
@@ -1126,7 +1226,12 @@ class StoreExtractor:
                     raw_values.extend(self._collect_address_countries(data[nested_key]))
         return raw_values
 
-    def _extract_meta_country(self, soup: BeautifulSoup) -> tuple[str | None, bool, bool]:
+    def _extract_meta_country(
+        self,
+        soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+    ) -> tuple[str | None, bool, bool]:
         """Extract country from all matching geo/business meta tags without hiding conflicts.
 
         Returns:
@@ -1141,10 +1246,18 @@ class StoreExtractor:
         countries: set[str] = set()
         ambiguous = False
         for attr_key, attr_val in meta_specs:
-            tags = soup.find_all(
-                "meta",
-                attrs={attr_key: lambda v, target=attr_val: v and v.strip().lower() == target},
-            )
+            if _dom_index is not None:
+                tags = [
+                    m
+                    for m in _dom_index.meta_tags
+                    if isinstance(m.attrs.get(attr_key), str)
+                    and m.attrs[attr_key].strip().lower() == attr_val
+                ]
+            else:
+                tags = soup.find_all(
+                    "meta",
+                    attrs={attr_key: lambda v, target=attr_val: v and v.strip().lower() == target},
+                )
             for tag in tags:
                 content = tag.get("content")
                 if not content:
@@ -1168,18 +1281,28 @@ class StoreExtractor:
             return None, True, False
         return None, False, False
 
-    def _extract_dom_address_countries(self, soup: BeautifulSoup) -> set[str]:
+    def _extract_dom_address_countries(
+        self,
+        soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+    ) -> set[str]:
         countries: set[str] = set()
         # Inspect all explicit address, footer, and contact/location containers so an
         # <address> tag lacking country text never masks country evidence in footer/contact.
         seen_ids: set[int] = set()
         containers: list[Any] = []
-        for el in (
-            *soup.find_all("address"),
-            *soup.select(
-                'footer, [class*="contact-info"], [class*="store-address"], [class*="company-address"]'
-            ),
-        ):
+        raw_iter = (
+            (*_dom_index.address_tags, *_dom_index.location_footer_tags)
+            if _dom_index is not None
+            else (
+                *soup.find_all("address"),
+                *soup.select(
+                    'footer, [class*="contact-info"], [class*="store-address"], [class*="company-address"]'
+                ),
+            )
+        )
+        for el in raw_iter:
             el_id = id(el)
             if el_id not in seen_ids:
                 seen_ids.add(el_id)
@@ -1205,6 +1328,8 @@ class StoreExtractor:
         self,
         soup: BeautifulSoup,
         json_ld_blocks: Sequence[Any] | None = None,
+        *,
+        _dom_index: Any = None,
     ) -> EvidenceMethod | None:
         """Detect structured single-country currency metadata as a weak UNVERIFIED clue.
 
@@ -1213,7 +1338,8 @@ class StoreExtractor:
         Never reads language tags or body prose; multi-country currencies (USD, EUR) return None.
         """
         # 1. Explicit HTML currency meta tags
-        for tag in soup.find_all("meta"):
+        meta_tags = _dom_index.meta_tags if _dom_index is not None else soup.find_all("meta")
+        for tag in meta_tags:
             itemprop = str(tag.get("itemprop") or "").strip().lower()
             prop = str(tag.get("property") or "").strip().lower()
             name = str(tag.get("name") or "").strip().lower()
@@ -1273,6 +1399,8 @@ class StoreExtractor:
         store_name: str | None = None,
         about_text: str | None = None,
         json_ld_blocks: Sequence[Any] | None = None,
+        *,
+        _dom_index: Any = None,
     ) -> tuple[str | None, EvidenceStatus, EvidenceMethod, float]:
         """Extract store category from structured, visible category, and title/description evidence.
 
@@ -1288,7 +1416,7 @@ class StoreExtractor:
             return next(iter(store_cats)), EvidenceStatus.FOUND, EvidenceMethod.JSON_LD, 0.95
 
         # 2. Explicit HTML Category Meta Tags
-        meta_cat = self._extract_meta_category(soup)
+        meta_cat = self._extract_meta_category(soup, _dom_index=_dom_index)
         if meta_cat:
             return meta_cat, EvidenceStatus.FOUND, EvidenceMethod.META, 0.90
 
@@ -1299,7 +1427,7 @@ class StoreExtractor:
             return next(iter(product_cats)), EvidenceStatus.FOUND, EvidenceMethod.JSON_LD, 0.80
 
         # 4. Visible DOM category / breadcrumb evidence
-        dom_cats = self._extract_visible_dom_categories(soup)
+        dom_cats = self._extract_visible_dom_categories(soup, _dom_index=_dom_index)
         if len(dom_cats) > 1:
             return None, EvidenceStatus.UNVERIFIED, EvidenceMethod.DOM, 0.50
         if len(dom_cats) == 1:
@@ -1310,33 +1438,55 @@ class StoreExtractor:
             soup,
             store_name=store_name,
             about_text=about_text,
+            _dom_index=_dom_index,
         )
 
-    def _extract_visible_dom_categories(self, soup: BeautifulSoup) -> set[str]:
+    def _extract_visible_dom_categories(
+        self,
+        soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+    ) -> set[str]:
         """Extract explicit visible store/breadcrumb category labels from DOM."""
         categories: set[str] = set()
 
         # Explicit DOM category markers
-        explicit_selectors = (
-            '[itemprop="category"]',
-            "[data-store-category]",
-            '[class*="store-category"]',
-            '[class*="merchant-category"]',
-        )
-        for sel in explicit_selectors:
-            for el in soup.select(sel):
-                raw = str(el.get("data-store-category") or el.get("content") or el.get_text(" ", strip=True) or "")
-                norm = self._normalize_category_text(raw)
-                if norm:
-                    categories.add(norm)
+        if _dom_index is not None:
+            explicit_lists = (
+                _dom_index.category_itemprop_tags,
+                _dom_index.category_data_attr_tags,
+                _dom_index.category_store_cls_tags,
+                _dom_index.category_merchant_cls_tags,
+            )
+            for tag_list in explicit_lists:
+                for el in tag_list:
+                    raw = str(el.get("data-store-category") or el.get("content") or el.get_text(" ", strip=True) or "")
+                    norm = self._normalize_category_text(raw)
+                    if norm:
+                        categories.add(norm)
+            bc_containers = _dom_index.breadcrumb_tags
+        else:
+            explicit_selectors = (
+                '[itemprop="category"]',
+                "[data-store-category]",
+                '[class*="store-category"]',
+                '[class*="merchant-category"]',
+            )
+            for sel in explicit_selectors:
+                for el in soup.select(sel):
+                    raw = str(el.get("data-store-category") or el.get("content") or el.get_text(" ", strip=True) or "")
+                    norm = self._normalize_category_text(raw)
+                    if norm:
+                        categories.add(norm)
 
-        # Structured breadcrumb top-level non-generic segment (e.g. Home > Electronics > Audio)
-        bc_containers = soup.select(
-            '[itemtype*="BreadcrumbList"], nav[aria-label*="breadcrumb" i], .breadcrumb, .breadcrumbs'
-        )
+            # Structured breadcrumb top-level non-generic segment (e.g. Home > Electronics > Audio)
+            bc_containers = soup.select(
+                '[itemtype*="BreadcrumbList"], nav[aria-label*="breadcrumb" i], .breadcrumb, .breadcrumbs'
+            )
+
         for bc in bc_containers:
             # Split breadcrumbs cleanly by list items / links / spans / separators
-            items = [self._clean_whitespace(el.get_text(" ", strip=True)) for el in bc.select("li, a, span")]
+            items = [self._clean_whitespace(el.get_text(" ", strip=True)) for el in _BREADCRUMB_ITEMS_COMPILED.select(bc)]
             if not items:
                 raw_text = self._clean_whitespace(bc.get_text(" ", strip=True))
                 items = [seg.strip() for seg in re.split(r"\s*[>/|»›]\s*", raw_text) if seg.strip()]
@@ -1354,6 +1504,8 @@ class StoreExtractor:
         soup: BeautifulSoup,
         store_name: str | None = None,
         about_text: str | None = None,
+        *,
+        _dom_index: Any = None,
     ) -> tuple[str | None, EvidenceStatus, EvidenceMethod, float]:
         """Match category clues from title, meta description, and about_text.
 
@@ -1380,7 +1532,7 @@ class StoreExtractor:
         sources: list[tuple[EvidenceMethod, set[str]]] = []
 
         # Title text (excluding store_name)
-        title_tag = soup.find("title")
+        title_tag = _dom_index.title_tag if _dom_index is not None else soup.find("title")
         if title_tag:
             title_clean = strip_store_name(title_tag.get_text(" ", strip=True))
             title_cats = match_categories(title_clean)
@@ -1389,7 +1541,8 @@ class StoreExtractor:
 
         # Meta description / og:description
         desc_parts: list[str] = []
-        for meta in soup.find_all("meta"):
+        meta_tags = _dom_index.meta_tags if _dom_index is not None else soup.find_all("meta")
+        for meta in meta_tags:
             m_name = str(meta.get("name") or "").strip().lower()
             m_prop = str(meta.get("property") or "").strip().lower()
             if (m_name == "description" or m_prop == "og:description") and meta.get("content"):
@@ -1470,17 +1623,33 @@ class StoreExtractor:
                     if norm:
                         product_cats.add(norm)
 
-    def _extract_meta_category(self, soup: BeautifulSoup) -> str | None:
+    def _extract_meta_category(
+        self,
+        soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+    ) -> str | None:
         meta_specs = (
             ("name", "category"),
             ("property", "og:category"),
             ("name", "store:category"),
         )
         for attr_key, attr_val in meta_specs:
-            tag = soup.find(
-                "meta",
-                attrs={attr_key: lambda v, target=attr_val: v and v.strip().lower() == target},
-            )
+            if _dom_index is not None:
+                tag = next(
+                    (
+                        m
+                        for m in _dom_index.meta_tags
+                        if isinstance(m.attrs.get(attr_key), str)
+                        and m.attrs[attr_key].strip().lower() == attr_val
+                    ),
+                    None,
+                )
+            else:
+                tag = soup.find(
+                    "meta",
+                    attrs={attr_key: lambda v, target=attr_val: v and v.strip().lower() == target},
+                )
             if tag and tag.get("content"):
                 norm = self._normalize_category_text(str(tag["content"]))
                 if norm:

@@ -30,6 +30,7 @@ from scraper_detection.schemas.evidence import (
     EvidenceStatus,
     SocialLinkRecord,
     map_access_state,
+    parse_http_url,
     parse_iso_timestamp,
 )
 
@@ -172,6 +173,35 @@ class ExtractedContactSocial:
         return field_name in self.records
 
 
+_EMAIL_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+_COMPILED_PHONE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Explicit prefix like Phone:, Tel:, Call our office:
+    re.compile(
+        r"(?:phone|tel|call|contact|toll[- ]?free|helpline|mobile|ph)[^0-9+()\n]{0,25}?([+]?[0-9 \t().-]{7,25})",
+        re.IGNORECASE,
+    ),
+    # Standard international with plus
+    re.compile(
+        r"(?<!\w)(\+[0-9]{1,4}[ \t.-]?\(?[0-9]{1,4}\)?[ \t.-]?[0-9]{2,5}[ \t.-]?[0-9]{3,5})"
+    ),
+    # Toll free 1-800 or 1800
+    re.compile(r"(?<!\w)(1[- ]?800[- ][0-9]{3}[- ][0-9]{4})\b"),
+    re.compile(r"(?<!\w)(1800[ \t.-]?[0-9]{3}[ \t.-]?[0-9]{3,4})\b"),
+    # US with area code and phone punctuation (avoids unformatted digit lists like "256 512 1024")
+    re.compile(
+        r"(?<!\w)(\([2-9][0-9]{2}\)[ \t.-]?[0-9]{3}[ \t.-]?[0-9]{4}|[2-9][0-9]{2}[.-][0-9]{3}[.-][0-9]{4})\b"
+    ),
+)
+
+_CONTACT_NAME_LABEL_RE = re.compile(
+    r"(?im)^[ \t]*(?:contact\s+(?:person|name)|attn|representative|founder|co-founder|owner)\s*[:\-]\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})[ \t]*$"
+)
+_CONTACT_NAME_INLINE_RE = re.compile(
+    r"(?i)\b(?:contact\s+(?:person|name)|attn)\s*[:\-]\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){1,3})\b"
+)
+
+
 class ContactSocialExtractor:
     """Extracts business contact info and social links deterministically."""
 
@@ -185,6 +215,7 @@ class ContactSocialExtractor:
         observed_at: datetime | None = None,
         *,
         _soup: BeautifulSoup | None = None,
+        _dom_index: Any = None,
     ) -> ExtractedContactSocial:
         """Extract contact (email, phone) and social profiles from HTML string."""
         if observed_at is None:
@@ -194,18 +225,35 @@ class ContactSocialExtractor:
             return self._build_empty_result(source_url, observed_at)
 
         soup = _soup if _soup is not None else BeautifulSoup(html, "html.parser")
+        cached_page_text: str | None = None
+
+        def get_page_text() -> str:
+            nonlocal cached_page_text
+            if cached_page_text is None:
+                cached_page_text = extract_text_excluding_tags(
+                    soup,
+                    exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
+                    block_tags=BLOCK_SEPARATOR_TAGS,
+                )
+            return cached_page_text
 
         # 1. Business Email Extraction
-        email, email_method, email_conf = self._extract_business_email(soup)
+        email, email_method, email_conf = self._extract_business_email(
+            soup, _dom_index=_dom_index, _get_page_text=get_page_text
+        )
 
         # 2. Business Contact Name Extraction
-        contact_name, name_method, name_conf = self._extract_contact_name(soup)
+        contact_name, name_method, name_conf = self._extract_contact_name(
+            soup, _dom_index=_dom_index, _get_page_text=get_page_text
+        )
 
         # 3. Business Phone Extraction
-        phone, phone_method, phone_conf = self._extract_business_phone(soup)
+        phone, phone_method, phone_conf = self._extract_business_phone(
+            soup, _dom_index=_dom_index, _get_page_text=get_page_text
+        )
 
         # 4. Social Profile Links Extraction
-        social_links_map = self._extract_social_links(soup, source_url)
+        social_links_map = self._extract_social_links(soup, source_url, _dom_index=_dom_index)
 
         records: dict[str, EvidenceRecord] = {}
 
@@ -277,6 +325,7 @@ class ContactSocialExtractor:
         record: Any,
         *,
         _soup: BeautifulSoup | None = None,
+        _dom_index: Any = None,
     ) -> ExtractedContactSocial:
         """Extract from a D2 CrawlRecord object, dict, or duck-type."""
         if record is None:
@@ -306,6 +355,7 @@ class ContactSocialExtractor:
             source_url=source_url,
             observed_at=observed_at,
             _soup=_soup,
+            _dom_index=_dom_index,
         )
 
     def extract_from_crawl_records(
@@ -313,6 +363,7 @@ class ContactSocialExtractor:
         records: Iterable[Any],
         *,
         _soups: dict[int, BeautifulSoup] | None = None,
+        _dom_indices: dict[int, Any] | None = None,
     ) -> ExtractedContactSocial:
         """Aggregate contact details and social links across multiple crawled pages."""
         combined_records: dict[str, EvidenceRecord] = {}
@@ -393,7 +444,10 @@ class ContactSocialExtractor:
                 first_source_url = src
 
             rec_soup = _soups.get(id(rec)) if _soups is not None else None
-            extracted = self.extract_from_crawl_record(rec, _soup=rec_soup)
+            rec_index = _dom_indices.get(id(rec)) if _dom_indices is not None else None
+            extracted = self.extract_from_crawl_record(
+                rec, _soup=rec_soup, _dom_index=rec_index
+            )
             for fld in SUPPORTED_CONTACT_FIELDS:
                 # Update if current aggregated field is not found and page has evidence
                 if combined_records[fld].value is None and extracted.is_found(fld):
@@ -452,12 +506,16 @@ class ContactSocialExtractor:
     def _extract_business_email(
         self,
         soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+        _get_page_text: Any = None,
     ) -> tuple[str | None, EvidenceMethod, float]:
         """Extract public business email using mailto: links and text regex."""
         # 1. Search mailto: links
-        mailto_links = soup.find_all(
-            "a",
-            href=lambda h: h and h.lower().startswith("mailto:"),
+        mailto_links = (
+            _dom_index.mailto_links
+            if _dom_index is not None
+            else soup.find_all("a", href=lambda h: h and h.lower().startswith("mailto:"))
         )
         for link in mailto_links:
             raw_href = link["href"].strip()
@@ -468,8 +526,12 @@ class ContactSocialExtractor:
                 return email_part, EvidenceMethod.DOM, 0.95
 
         # 2. Prioritize footer and contact sections (exclude script/style/svg)
-        contact_containers = soup.find_all(
-            attrs={"class": lambda c: c and any(w in c.lower() for w in ("contact", "footer", "support", "help"))}
+        contact_containers = (
+            _dom_index.contact_email_containers
+            if _dom_index is not None
+            else soup.find_all(
+                attrs={"class": lambda c: c and any(w in c.lower() for w in ("contact", "footer", "support", "help"))}
+            )
         )
         for container in contact_containers:
             text = extract_text_excluding_tags(
@@ -482,10 +544,14 @@ class ContactSocialExtractor:
                 return candidates[0], EvidenceMethod.REGEX, 0.90
 
         # 3. Scan whole visible page text (excluding script/style/svg)
-        page_text = extract_text_excluding_tags(
-            soup,
-            exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
-            block_tags=BLOCK_SEPARATOR_TAGS,
+        page_text = (
+            _get_page_text()
+            if _get_page_text is not None
+            else extract_text_excluding_tags(
+                soup,
+                exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
+                block_tags=BLOCK_SEPARATOR_TAGS,
+            )
         )
         candidates = self._find_emails_in_text(page_text)
         if candidates:
@@ -498,8 +564,7 @@ class ContactSocialExtractor:
         if not text:
             return []
 
-        pattern = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
-        raw_matches = re.findall(pattern, text)
+        raw_matches = _EMAIL_CANDIDATE_RE.findall(text)
 
         valid_emails: list[str] = []
         for em in raw_matches:
@@ -556,12 +621,16 @@ class ContactSocialExtractor:
     def _extract_business_phone(
         self,
         soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+        _get_page_text: Any = None,
     ) -> tuple[str | None, EvidenceMethod, float]:
         """Extract public business phone from tel: links and text regex."""
         # 1. Search tel: links
-        tel_links = soup.find_all(
-            "a",
-            href=lambda h: h and h.lower().startswith("tel:"),
+        tel_links = (
+            _dom_index.tel_links
+            if _dom_index is not None
+            else soup.find_all("a", href=lambda h: h and h.lower().startswith("tel:"))
         )
         for link in tel_links:
             raw_href = link["href"].strip()
@@ -572,8 +641,12 @@ class ContactSocialExtractor:
                 return norm_phone, EvidenceMethod.DOM, 0.95
 
         # 2. Prioritize footer and contact sections (exclude script/style/svg, isolate blocks)
-        contact_containers = soup.find_all(
-            attrs={"class": lambda c: c and any(w in c.lower() for w in ("contact", "footer", "support", "help", "phone", "header"))}
+        contact_containers = (
+            _dom_index.contact_phone_containers
+            if _dom_index is not None
+            else soup.find_all(
+                attrs={"class": lambda c: c and any(w in c.lower() for w in ("contact", "footer", "support", "help", "phone", "header"))}
+            )
         )
         for container in contact_containers:
             text = extract_text_excluding_tags(
@@ -586,10 +659,14 @@ class ContactSocialExtractor:
                 return candidates[0], EvidenceMethod.REGEX, 0.90
 
         # 3. Scan whole visible page text (excluding script/style/svg, isolate blocks)
-        page_text = extract_text_excluding_tags(
-            soup,
-            exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
-            block_tags=BLOCK_SEPARATOR_TAGS,
+        page_text = (
+            _get_page_text()
+            if _get_page_text is not None
+            else extract_text_excluding_tags(
+                soup,
+                exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
+                block_tags=BLOCK_SEPARATOR_TAGS,
+            )
         )
         candidates = self._find_phones_in_text(page_text)
         if candidates:
@@ -602,27 +679,9 @@ class ContactSocialExtractor:
         if not text:
             return []
 
-        # Common phone patterns (using horizontal whitespace [ \t] so separate lines/buttons never merge):
-        # - Explicit prefix: Phone: ..., Call: ..., Tel: ...
-        # - International: +1 (555) 123-4567, +91 98765 43210, +44 20 7946 0958
-        # - US/Standard: 1-800-555-0199, (555) 123-4567, 555-123-4567
-        # - Indian/local: +91-9876543210, 080-12345678, 1800 123 4567
-        phone_patterns = (
-            # Explicit prefix like Phone:, Tel:, Call our office:
-            r"(?i)(?:phone|tel|call|contact|toll[- ]?free|helpline|mobile|ph)[^0-9+()\n]{0,25}?([+]?[0-9 \t().-]{7,25})",
-            # Standard international with plus
-            r"(?<!\w)(\+[0-9]{1,4}[ \t.-]?\(?[0-9]{1,4}\)?[ \t.-]?[0-9]{2,5}[ \t.-]?[0-9]{3,5})",
-            # Toll free 1-800 or 1800
-            r"(?<!\w)(1[- ]?800[- ][0-9]{3}[- ][0-9]{4})\b",
-            r"(?<!\w)(1800[ \t.-]?[0-9]{3}[ \t.-]?[0-9]{3,4})\b",
-            # US with area code and phone punctuation (avoids unformatted digit lists like "256 512 1024")
-            r"(?<!\w)(\([2-9][0-9]{2}\)[ \t.-]?[0-9]{3}[ \t.-]?[0-9]{4}|[2-9][0-9]{2}[.-][0-9]{3}[.-][0-9]{4})\b",
-        )
-
         candidates: list[str] = []
-        for pat in phone_patterns:
-            matches = re.finditer(pat, text)
-            for m in matches:
+        for pat in _COMPILED_PHONE_PATTERNS:
+            for m in pat.finditer(text):
                 raw_match = m.group(1) if m.groups() else m.group(0)
                 norm = self._normalize_phone(raw_match)
                 if self._is_valid_phone(norm):
@@ -671,13 +730,22 @@ class ContactSocialExtractor:
         self,
         soup: BeautifulSoup,
         source_url: str,
+        *,
+        _dom_index: Any = None,
     ) -> dict[str, str]:
         """Detect and classify official social profile URLs using BeautifulSoup & urllib.parse."""
         profiles: dict[str, str] = {}
 
-        for a in soup.find_all("a", href=True):
+        anchor_tags = (
+            _dom_index.a_href_tags
+            if _dom_index is not None
+            else soup.find_all("a", href=True)
+        )
+        for a in anchor_tags:
             raw_href = a["href"].strip()
-            if not raw_href or raw_href.lower().startswith(
+            if not raw_href or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_href):
+                continue
+            if raw_href.lower().startswith(
                 ("#", "javascript:", "mailto:", "tel:", "data:", "vbscript:")
             ):
                 continue
@@ -685,8 +753,11 @@ class ContactSocialExtractor:
             resolved_url = self._resolve_social_url(raw_href, source_url)
             if not resolved_url:
                 continue
+            validated_resolved = parse_http_url(resolved_url)
+            if validated_resolved is None:
+                continue
 
-            parsed = urlparse(resolved_url)
+            parsed = urlparse(validated_resolved[0])
             netloc = parsed.netloc.lower()
 
             # Strip port and www. or m.
@@ -699,30 +770,43 @@ class ContactSocialExtractor:
 
             path = parsed.path.strip("/")
 
+            candidate_platform: str | None = None
+            candidate_url: str | None = None
+
             # 1. Instagram
             if netloc in ("instagram.com", "instagr.am"):
                 if "instagram" not in profiles and self._is_valid_social_path("instagram", path):
-                    profiles["instagram"] = f"https://www.instagram.com/{path}/"
+                    candidate_platform = "instagram"
+                    candidate_url = f"https://www.instagram.com/{path}/"
 
             # 2. Facebook
             elif netloc in ("facebook.com", "fb.com", "fb.me"):
                 if "facebook" not in profiles and self._is_valid_social_path("facebook", path):
-                    profiles["facebook"] = f"https://www.facebook.com/{path}/"
+                    candidate_platform = "facebook"
+                    candidate_url = f"https://www.facebook.com/{path}/"
 
             # 3. YouTube
             elif netloc in ("youtube.com", "youtu.be"):
                 if "youtube" not in profiles and self._is_valid_social_path("youtube", path):
-                    profiles["youtube"] = f"https://www.youtube.com/{path}"
+                    candidate_platform = "youtube"
+                    candidate_url = f"https://www.youtube.com/{path}"
 
             # 4. Twitter / X
             elif netloc in ("twitter.com", "x.com"):
                 if "twitter" not in profiles and self._is_valid_social_path("twitter", path):
-                    profiles["twitter"] = f"https://x.com/{path}"
+                    candidate_platform = "twitter"
+                    candidate_url = f"https://x.com/{path}"
 
             # 5. LinkedIn
             elif netloc == "linkedin.com":
                 if "linkedin" not in profiles and self._is_valid_social_path("linkedin", path):
-                    profiles["linkedin"] = f"https://www.linkedin.com/{path}"
+                    candidate_platform = "linkedin"
+                    candidate_url = f"https://www.linkedin.com/{path}"
+
+            if candidate_platform and candidate_url:
+                validated_canonical = parse_http_url(candidate_url)
+                if validated_canonical is not None:
+                    profiles[candidate_platform] = validated_canonical[0]
 
         return profiles
 
@@ -790,20 +874,32 @@ class ContactSocialExtractor:
     def _extract_contact_name(
         self,
         soup: BeautifulSoup,
+        *,
+        _dom_index: Any = None,
+        _get_page_text: Any = None,
     ) -> tuple[str | None, EvidenceMethod, float]:
         """Conservatively extract an explicit public contact person name from JSON-LD or labeled DOM text."""
         # 1. JSON-LD ContactPoint / Person
-        for data in parse_json_ld_blocks(soup):
+        blocks = (
+            _dom_index.json_ld_blocks
+            if _dom_index is not None
+            else parse_json_ld_blocks(soup)
+        )
+        for data in blocks:
             json_name = self._find_contact_name_in_json(data)
             if json_name:
                 return json_name, EvidenceMethod.JSON_LD, 0.90
 
         # 2. Explicit labeled contact person in contact/footer/team sections or page text
-        contact_containers = soup.find_all(
-            attrs={
-                "class": lambda c: c
-                and any(w in (c if isinstance(c, str) else " ".join(c)).lower() for w in ("contact", "footer", "support", "help", "about", "team"))
-            }
+        contact_containers = (
+            _dom_index.contact_name_containers
+            if _dom_index is not None
+            else soup.find_all(
+                attrs={
+                    "class": lambda c: c
+                    and any(w in (c if isinstance(c, str) else " ".join(c)).lower() for w in ("contact", "footer", "support", "help", "about", "team"))
+                }
+            )
         )
         search_texts = [
             extract_text_excluding_tags(
@@ -815,23 +911,19 @@ class ContactSocialExtractor:
         ]
         if not search_texts:
             search_texts = [
-                extract_text_excluding_tags(
+                _get_page_text()
+                if _get_page_text is not None
+                else extract_text_excluding_tags(
                     soup,
                     exclude_tags=DEFAULT_NON_VISIBLE_TAGS,
                     block_tags=BLOCK_SEPARATOR_TAGS,
                 )
             ]
 
-        label_pattern = re.compile(
-            r"(?im)^[ \t]*(?:contact\s+(?:person|name)|attn|representative|founder|co-founder|owner)\s*[:\-]\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})[ \t]*$"
-        )
-        inline_pattern = re.compile(
-            r"(?i)\b(?:contact\s+(?:person|name)|attn)\s*[:\-]\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){1,3})\b"
-        )
         for text in search_texts:
             if not text:
                 continue
-            for pat in (label_pattern, inline_pattern):
+            for pat in (_CONTACT_NAME_LABEL_RE, _CONTACT_NAME_INLINE_RE):
                 for m in pat.finditer(text):
                     cand = re.sub(r"\s+", " ", m.group(1)).strip(" .,;:")
                     if self._is_valid_contact_name(cand):

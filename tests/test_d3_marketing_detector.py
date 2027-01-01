@@ -469,3 +469,69 @@ def test_pipeline_integration_with_marketing_detection():
     assert "detected_technologies" in d
     assert any(t["category"] == "marketing" and t["name"] == "Klaviyo" for t in d["detected_technologies"])
     assert "detected_marketing_platforms" not in d
+
+
+def test_klaviyo_secondary_cdn_and_ajax_action_rules_with_negatives():
+    """Verify klaviyo_cdn_script and klaviyo_ajax_action positive detection and host/query negatives."""
+    detector = MarketingDetector()
+
+    for cdn_url in (
+        "https://static-tracking.klaviyo.com/onsite/js/v1.js",
+        "https://fast.a.klaviyo.com/media/js/analytics/klaviyo_analytics.js",
+    ):
+        res_cdn = detector.detect_from_html(
+            "<html><body></body></html>",
+            source_url="https://store.example.com/",
+            script_urls=[cdn_url],
+        )
+        assert res_cdn.evidence.status == EvidenceStatus.FOUND
+        assert res_cdn.evidence.confidence == 0.75
+        assert "klaviyo_cdn_script" in [i.indicator_name for i in res_cdn.matched_indicators]
+
+    res_ajax = detector.detect_from_html(
+        '<html><body><form action="https://manage.kmail-lists.com/ajax/subscriptions/subscribe"></form></body></html>',
+        source_url="https://store.example.com/",
+    )
+    assert res_ajax.evidence.status == EvidenceStatus.FOUND
+    assert res_ajax.evidence.confidence == 0.80
+    assert "klaviyo_ajax_action" in [i.indicator_name for i in res_ajax.matched_indicators]
+
+    neg_html = """
+    <html><head>
+        <script src="https://evil-a.klaviyo.com/media/js/fake.js"></script>
+        <script src="https://cdn.example.com/pixel.js?ref=static-tracking.klaviyo.com"></script>
+    </head><body>
+        <form action="/local-submit?next=manage.kmail-lists.com/ajax/subscriptions/subscribe"></form>
+    </body></html>
+    """
+    res_neg = detector.detect_from_html(neg_html, source_url="https://neg.example.com/")
+    assert res_neg.evidence.status == EvidenceStatus.NOT_OBSERVED
+    assert res_neg.detected_platforms == []
+
+
+def test_mailchimp_secondary_embed_and_validator_scripts_with_negatives():
+    """Verify mailchimp_embed_js and mailchimp_validator_js positive detection and host negatives."""
+    detector = MarketingDetector()
+
+    for script_url, expected_ind in (
+        ("https://downloads.mailchimp.com/js/signup-forms/popup/embed.js", "mailchimp_embed_js"),
+        ("https://s3.amazonaws.com/downloads.mailchimp.com/js/mc-validate.js", "mailchimp_validator_js"),
+    ):
+        res_pos = detector.detect_from_html(
+            "<html><body></body></html>",
+            source_url="https://store.example.com/",
+            script_urls=[script_url],
+        )
+        assert res_pos.evidence.status == EvidenceStatus.FOUND
+        assert res_pos.evidence.confidence == 0.75
+        assert expected_ind in [i.indicator_name for i in res_pos.matched_indicators]
+
+    neg_html = """
+    <html><head>
+        <script src="https://downloads-mailchimp.example.com/js/signup-forms/popup/embed.js"></script>
+        <script src="https://cdn.example.com/js/mc-validate.js?src=s3.amazonaws.com/downloads.mailchimp.com/js/mc-validate.js"></script>
+    </head><body></body></html>
+    """
+    res_neg = detector.detect_from_html(neg_html, source_url="https://neg.example.com/")
+    assert res_neg.evidence.status == EvidenceStatus.NOT_OBSERVED
+    assert res_neg.detected_platforms == []

@@ -22,7 +22,12 @@ from urllib.parse import urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
-from scraper_detection._html_utils import get_record_field, get_record_url
+from scraper_detection._html_utils import (
+    PageDOMIndex,
+    build_page_dom_index,
+    get_record_field,
+    get_record_url,
+)
 from scraper_detection.detection.marketing_detector import (
     MarketingDetectionResult,
     MarketingDetector,
@@ -388,15 +393,22 @@ class D3ExtractionPipeline:
                     base_url = cand_url
                     break
 
-        # 1b. Parse rendered HTML once per accessible record so downstream detectors/extractors
-        #     share a read-only BeautifulSoup tree without re-parsing 8-10 times per page.
+        # 1b. Parse rendered HTML and build a single-pass DOM index once per accessible record
+        #     so downstream detectors/extractors reuse read-only trees, JSON-LD blocks, and element buckets.
         soups_by_record: dict[int, BeautifulSoup] = {}
+        dom_indices_by_record: dict[int, PageDOMIndex] = {}
+        json_ld_blocks_by_record: dict[int, list[Any]] = {}
         for rec in records:
             if map_access_state(get_record_field(rec, "access_state")) is not None:
                 continue
             html = get_record_field(rec, "rendered_html", "")
             if isinstance(html, str) and html.strip():
-                soups_by_record[id(rec)] = BeautifulSoup(html, "html.parser")
+                soup = BeautifulSoup(html, "html.parser")
+                rec_id = id(rec)
+                soups_by_record[rec_id] = soup
+                dom_index = build_page_dom_index(soup)
+                dom_indices_by_record[rec_id] = dom_index
+                json_ld_blocks_by_record[rec_id] = dom_index.json_ld_blocks
 
         # 2. Run Platform Detection across bundle
         platform_result = self.platform_detector.detect_from_crawl_records(
@@ -405,12 +417,12 @@ class D3ExtractionPipeline:
 
         # 3. Run Store Details Extraction across records
         store_result = self.store_extractor.extract_from_crawl_records(
-            records, _soups=soups_by_record
+            records, _soups=soups_by_record, _dom_indices=dom_indices_by_record
         )
 
         # 4. Run Contact & Social Extraction across records
         cs_result = self.contact_social_extractor.extract_from_crawl_records(
-            records, _soups=soups_by_record
+            records, _soups=soups_by_record, _dom_indices=dom_indices_by_record
         )
 
         # 5. Run Marketing Platform Detection across records
@@ -430,7 +442,10 @@ class D3ExtractionPipeline:
 
         # 8. Run Observation Signal Mapping across records with manifest coverage context
         obs_result = self.observation_extractor.extract_from_crawl_records(
-            records, manifest=manifest, _soups=soups_by_record
+            records,
+            manifest=manifest,
+            _soups=soups_by_record,
+            _dom_indices=dom_indices_by_record,
         )
 
         # 9. Run Product Extraction (JSON-LD first, DOM fallback) across accessible records
@@ -439,6 +454,7 @@ class D3ExtractionPipeline:
             records,
             parse_errors_out=product_parse_errors,
             _soups=soups_by_record,
+            _dom_indices=dom_indices_by_record,
         )
 
         # Collect parse and diagnostic inspection errors for Day 18 / Day 19 coverage
@@ -456,6 +472,7 @@ class D3ExtractionPipeline:
             base_url=base_url,
             parse_errors=parse_errors,
             _soups=soups_by_record,
+            _json_ld_blocks_by_record=json_ld_blocks_by_record,
         )
 
         # 10. Assemble canonical DB-aligned EvidenceRecord collection
@@ -827,6 +844,7 @@ class D3ExtractionPipeline:
         parse_errors_out: list[dict[str, Any]] | None = None,
         *,
         _soups: dict[int, BeautifulSoup] | None = None,
+        _dom_indices: dict[int, PageDOMIndex] | None = None,
     ) -> list[ExtractedProduct]:
         """Extract products from accessible records, prioritizing JSON-LD over DOM."""
         combined_products: list[ExtractedProduct] = []
@@ -855,17 +873,21 @@ class D3ExtractionPipeline:
                 continue
 
             rec_soup = _soups.get(id(rec)) if _soups is not None else None
+            rec_index = _dom_indices.get(id(rec)) if _dom_indices is not None else None
 
             # Step A: Try JSON-LD extraction, otherwise fall back to DOM product extraction
             page_products = self.json_ld_extractor.extract_from_crawl_record(
-                rec, _soup=rec_soup
+                rec,
+                _soup=rec_soup,
+                _json_ld_blocks=rec_index.json_ld_blocks if rec_index is not None else None,
+                _json_ld_errors=rec_index.json_ld_errors if rec_index is not None else None,
             )
             if parse_errors_out is not None:
                 parse_errors_out.extend(getattr(self.json_ld_extractor, "last_parse_errors", []))
 
             if not page_products:
                 page_products = self.dom_product_extractor.extract_from_crawl_record(
-                    rec, _soup=rec_soup
+                    rec, _soup=rec_soup, _dom_index=rec_index
                 )
 
             for p in page_products:

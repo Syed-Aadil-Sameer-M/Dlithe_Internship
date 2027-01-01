@@ -971,3 +971,36 @@ def test_unknown_and_unmapped_fields_handled_safely_by_db_mapper():
     preserved = {ev.field: ev for ev in payload.evidence_records}
     assert preserved["custom.unmapped_metric"].source_url == "https://unknown-field-shop.com"
     assert preserved["store.about_text"].source_url == "https://unknown-field-shop.com/about"
+
+
+def test_db_mapper_accepts_bundle_after_filtering_control_char_social_links():
+    """Store extraction with control-char social anchors maps cleanly into D1DatabasePayload."""
+    bundle = CrawlBundle(
+        base_url="https://clean-social-shop.com",
+        records=[
+            CrawlRecord(
+                canonical_url="https://clean-social-shop.com/",
+                source_url="https://clean-social-shop.com/",
+                page_type=PageType.HOMEPAGE,
+                access_state=AccessState.ACCESSIBLE,
+                rendered_html="""
+                <html><head><title>Clean Social Shop</title></head><body>
+                    <a href="mailto:team@clean-social-shop.com">Contact</a>
+                    <a href="https://instagram.com/cafeetoile\x00">IG Broken</a>
+                    <a href="https://facebook.com/cleansocial\x07">FB Broken</a>
+                    <a href="https://x.com/cleansocial">X Valid</a>
+                    <a href="https://www.x.com/cleansocial">X Duplicate</a>
+                </body></html>
+                """,
+            )
+        ],
+    )
+
+    result = extract_store_data(bundle)
+    payload = map_extraction_result_to_db(result, crawl_bundle=bundle)
+
+    assert payload.stores.domain == "clean-social-shop.com"
+    assert payload.store_profiles.contact_email == "team@clean-social-shop.com"
+    assert [(s.platform, s.url) for s in payload.social_links] == [
+        ("twitter", "https://x.com/cleansocial"),
+    ]

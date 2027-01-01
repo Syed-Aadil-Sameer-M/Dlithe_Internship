@@ -2,8 +2,16 @@
 
 - **Branch:** `feature/dev3-scraper-detection`
 - **Owner:** Developer 3 (Deterministic Scraping, Store Profile & Technology Detection)
-- **Target Production Database:** PostgreSQL with Supabase (`origin/feature/dev1-backend-core`)
-- **Verification Baseline:** `318 passed` (`pytest -v`; SQLite-specific compatibility tests removed as production uses PostgreSQL with Supabase)
+- **Target Production Database:** PostgreSQL with Supabase (`origin/feature/dev1-backend-core`, versioned `supabase/migrations/`)
+- **Verification Baseline:** `327 passed, 0 failed, 0 skipped, 0 xfailed` across all 25 `tests/test_d3_*.py` modules
+- **Release Status:** Code & tests freeze-ready at candidate level on `feature/dev3-scraper-detection` (**not formally team-approved or Git-tagged as a release candidate**; pending D1/D4/D5/D6 sign-offs)
+
+---
+
+## 0. Latest Pre-Freeze Hardening Commits (`feature/dev3-scraper-detection`)
+
+- **`e3a7532`** (`fix(dev3): align database field map with emitted evidence fields`): Updated `D3_TO_D1_FIELD_MAP` in `scraper_detection/db_adapter.py` to match the 15 actual emitted `EvidenceRecord.field` keys + D1 PostgreSQL table columns, removed derived `platform_confidence`/`platform_evidence` pseudo-fields from the field map while preserving `D1DatabaseMapper.map_result()` behavior, confirmed `store.about_text` as evidence-only, and added regression tests in `tests/test_d3_db_adapter.py`.
+- **`c7002ad`** (`fix(dev3): improve product deduplication and offer enrichment`): Fixed single-card `product`/`product_detail` URL recovery in `DOMProductExtractor`, implemented atomic offer bundle enrichment (`_merge_product_offer`) and URL-only cross-page identity (`_normalize_product_url` preserving case-sensitive path/query distinctions) in `D3ExtractionPipeline`, added currency-aware intra-page deduplication, and added provenance/edge-case tests in `tests/test_d3_dom_product_extractor.py` and `tests/test_d3_pre_pr_audit_regressions.py`.
 
 ---
 
@@ -66,27 +74,42 @@
 
 ---
 
-## 2. Frozen MVP Technology Detector Dictionary
+## 2. Frozen MVP Technology Detector Dictionary (10 Technologies, 72 Rules)
 
 | Category | Canonical Name | Rule Set & Count | Positive & Negative Fixtures / Tests |
 |---|---|---|---|
-| `ecommerce` | **Shopify** | `PLATFORM_RULES` (10 rules) | `tests/fixtures/reference_shopify/`, `fp_platform_misleading.html`, `positive_multi_tech_real.html`, `test_d3_platform_detector.py`, `test_d3_day17_tech_matrix.py` |
-| `ecommerce` | **WooCommerce** | `PLATFORM_RULES` (9 rules) | `tests/fixtures/reference_woocommerce/`, `fp_platform_misleading.html`, `test_d3_platform_detector.py`, `test_d3_day17_tech_matrix.py` |
-| `ecommerce` | **Magento** | `PLATFORM_RULES` (7 rules) | `tests/fixtures/reference_magento/`, `fp_platform_misleading.html`, `test_d3_platform_detector.py`, `test_d3_day17_tech_matrix.py` |
-| `marketing` | **Klaviyo** | `MARKETING_RULES` (8 rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_marketing_detector.py`, `test_d3_day17_tech_matrix.py` |
-| `marketing` | **Mailchimp** | `MARKETING_RULES` (9 rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_marketing_detector.py`, `test_d3_day17_tech_matrix.py` |
-| `sms` | **SMSBump** | `SMS_RULES` (7 rules) | `positive_multi_tech_real.html`, `fp_smsbump_only_yotpo_boundary.html`, `test_d3_day9_indicators.py`, `test_d3_day17_tech_matrix.py` |
-| `review` | **Yotpo** | `REVIEW_RULES` (6 rules) | `positive_multi_tech_real.html`, `fp_smsbump_only_yotpo_boundary.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_day17_tech_matrix.py` |
-| `review` | **Okendo** | `REVIEW_RULES` (5 rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_day9_indicators.py`, `test_d3_day17_tech_matrix.py` |
-| `review` | **Stamped** | `REVIEW_RULES` (6 rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_day9_indicators.py`, `test_d3_day17_tech_matrix.py` |
-| `review` | **Judge.me** | `REVIEW_RULES` (5 rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_day9_indicators.py`, `test_d3_day17_tech_matrix.py` |
+| `ecommerce` | **Shopify** | `PLATFORM_RULES` (`10` rules) | `tests/fixtures/reference_shopify/`, `fp_platform_misleading.html`, `positive_multi_tech_real.html`, `test_d3_platform_detector.py`, `test_d3_day17_tech_matrix.py` |
+| `ecommerce` | **WooCommerce** | `PLATFORM_RULES` (`9` rules) | `tests/fixtures/reference_woocommerce/`, `fp_platform_misleading.html`, `test_d3_platform_detector.py`, `test_d3_day17_tech_matrix.py` |
+| `ecommerce` | **Magento** | `PLATFORM_RULES` (`7` rules) | `tests/fixtures/reference_magento/`, `fp_platform_misleading.html`, `test_d3_platform_detector.py`, `test_d3_day17_tech_matrix.py` |
+| `marketing` | **Klaviyo** | `MARKETING_RULES` (`8` rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_marketing_detector.py`, `test_d3_day17_tech_matrix.py` |
+| `marketing` | **Mailchimp** | `MARKETING_RULES` (`9` rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_marketing_detector.py`, `test_d3_day17_tech_matrix.py` |
+| `sms` | **SMSBump** | `SMS_RULES` (`7` rules) | `positive_multi_tech_real.html`, `fp_smsbump_only_yotpo_boundary.html`, `test_d3_day9_indicators.py`, `test_d3_day17_tech_matrix.py` |
+| `review` | **Yotpo** | `REVIEW_RULES` (`6` rules) | `positive_multi_tech_real.html`, `fp_smsbump_only_yotpo_boundary.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_day17_tech_matrix.py` |
+| `review` | **Okendo** | `REVIEW_RULES` (`5` rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_day9_indicators.py`, `test_d3_day17_tech_matrix.py` |
+| `review` | **Stamped** | `REVIEW_RULES` (`6` rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_day9_indicators.py`, `test_d3_day17_tech_matrix.py` |
+| `review` | **Judge.me** | `REVIEW_RULES` (`5` rules) | `positive_multi_tech_real.html`, `fp_marketing_sms_reviews_misleading.html`, `test_d3_day9_indicators.py`, `test_d3_day17_tech_matrix.py` |
 
+- **Total MVP Fingerprint Coverage:** `26` platform rules (`PLATFORM_RULES`) + `17` marketing rules (`MARKETING_RULES`) + `7` SMS rules (`SMS_RULES`) + `22` review rules (`REVIEW_RULES`) = **`72` active rules** across **`10` MVP technologies**, paired with `20` canonical entries in `CANONICAL_TECHNOLOGY_ALIASES`.
 - **Canonical Alias Map (`CANONICAL_TECHNOLOGY_ALIASES`, 20 entries):** Maps vendor/domain variants (`cdn.shopify.com`, `adobe commerce`, `smsbump.yotpo.com`, `sms-bump.yotpo.com`, `yotpo smsbump`, `smsbump by yotpo`, `stamped.io`, `stampedio`, `judgeme`, etc.) via `normalize_technology_name()` and merges multi-page observations cleanly inside `NormalizedTechnologyProfile` (`StoreExtractionResult.technology_profile`).
 - **False-Positive Boundaries Preserved:**
   - Public script/widget detection sets `active_usage_proved = False`.
   - `sms-bump.yotpo.com` and `smsbump.yotpo.com` are isolated strictly to `SMSBump` (`sms`) and never trigger `Yotpo` (`review`).
   - HTML comments/prose mentions, wrong third-party CDN hosts, and disabled scripts do not produce `FOUND` technology detections; weak single signals stay `UNVERIFIED`.
   - `Okendo` script detection covers both `cdn.okendo.io` and `cdn-static.okendo.io`.
+
+### 2.1 Post-v1 Stretch Detector & Feature Backlog (Deferred Beyond Feature Freeze)
+
+In accordance with the Day 21 scope lock (no speculative new platform additions during Week 4 unless resolving a release-blocking defect), the following items are recorded strictly as post-v1 backlog:
+
+- **Stretch Technology Detectors (Post-v1):**
+  - **Subscriptions:** `Recharge`
+  - **Customer Support / Helpdesk:** `Gorgias`
+  - **Additional Email / Marketing:** `Omnisend`
+  - **Additional SMS Marketing:** `Attentive`, `Postscript`
+  - **Loyalty & Retention:** `Loyalty applications` (e.g., Smile.io, LoyaltyLion, Yotpo Loyalty)
+- **Stretch Extraction / QA Scope (Post-v1):**
+  - `50-store batch validation` (load/scale exercise beyond the 20-store release benchmark)
+  - `Social follower-count enrichment` (`social_links.follower_count` remains `None` in v1; avoids unauthenticated scraping of social APIs/profiles)
 
 ---
 
@@ -124,14 +147,17 @@
 
 ---
 
-## 6. Pending D1 / D4 / D5 Integration Dependencies (Outside D3)
+## 6. Pending D1 / D4 / D5 / D6 Approvals & Integration Dependencies (Outside D3)
+
+> Note: The Extraction v1 candidate is **not yet formally team-approved or Git-tagged**. The items below require cross-developer sign-off or integration work in other teams' modules:
 
 1. **D1 Backend (`origin/feature/dev1-backend-core` — `backend/app/services/pipeline_factory.py` & `supabase_repository.py`):**
-   - Route `StoreExtractionResult` through `map_extraction_result_to_db(result)` instead of reading `extraction.to_dict()` directly (prevents mapping `NOT_OBSERVED` `platform_confidence=1.0` to `"high"`, preserves `stores.platform_evidence`, avoids silent loss of blocked/unavailable crawl evidence before D3 runs, and supplies `pages_visited` from `coverage.pages_seen`).
-   - Add `platform_evidence` to D1 `StoreProfile` model and `SupabaseRepository.persist_profile()` / `get_job_status()`.
-2. **D1 / D4 Confidence Tier Threshold Alignment:**
-   - Reconcile D3 `confidence_to_tier()` (`>= 0.80` high, `>= 0.65` medium) with D4 `evidence_validator.py` thresholds (`0.60` medium / `0.85` high, imported by D1 `pipeline_factory.py`).
-3. **D1 / D4 Evidence Field & Category Contract Decisions:**
+   - Wire `map_extraction_result_to_db(result)` instead of reading `extraction.to_dict()` manually (fixes `NOT_OBSERVED` `platform_confidence=1.0` -> `"high"` mapping, preserves blocked/unavailable crawl evidence instead of raising `StageError` pre-D3, and passes `coverage.pages_seen` to `crawl_runs.pages_visited`).
+   - Persist `stores.platform_evidence` in `SupabaseRepository.persist_profile()`.
+2. **D1 / D4 Confidence Tier Threshold Alignment & Evidence Validation Sign-off:**
+   - Formally align D3 `confidence_to_tier()` (`>= 0.80` high / `>= 0.65` medium) with D4 `evidence_validator.py` (`0.85` high / `0.60` medium, imported by D1) once D1/D4 confirm, and merge D4's `technology_evidence.py` into D1.
+3. **D1 / D4 / D5 Evidence Field & Display Contract Decisions:**
    - D4 `narrative_input.py` (`FIELD_POLICY`) already covers D3's Day 12 keys while intentionally excluding `store.about_text`, `discount_text_sample`, `promotion.discount_code`, `signup.popup`, and `product.*`.
-   - Confirm whether `detected_technologies` omits or includes `ecommerce` (`StoreExtractionResult.detected_technologies` includes `ecommerce`, whereas `map_extraction_result_to_db()` excludes it unless `include_ecommerce_in_technologies=True`) and standardize `"review"` vs `"reviews"` category naming across D1/D5.
-   - Confirm whether `has_email_popup` retains all observed email signup forms (`email_popup_semantics: "all_email_signup_forms"`) or restricts to modal popups (`signup.popup`).
+   - Confirm `"review"` vs `"reviews"` category literal across `detected_technologies`, whether `ecommerce` remains excluded by default in `map_extraction_result_to_db()` (`include_ecommerce_in_technologies=False`), `has_email_popup` semantics (`"all_email_signup_forms"` vs modal-only `signup.popup`), `source_url` vs `canonical_url` priority, and D4/D5 approval of country/category uncertainty & sampled product count labels.
+4. **D2 / D6 QA & CI Dependencies:**
+   - Obtain 8–10 real e-commerce store `CrawlBundle` exports from DEV2 for joint D2/D6 false-positive review & benchmark validation, obtain D6 review of MVP rule matrix coverage, and resolve Playwright availability in D6 CI (`pytest` root collection currently errors on D2 Playwright tests without Playwright installed).

@@ -258,3 +258,88 @@ def test_indicators_preservation_and_confidence_range():
         assert isinstance(ind.method, EvidenceMethod)
 
     assert 0.0 <= res.evidence.confidence <= 1.0
+
+
+def test_shopify_secondary_rules_and_negative_boundaries():
+    """Verify shopify_meta_checkout_api and shopify_payment_button positive and negative behavior."""
+    meta_html = """
+    <html><head>
+        <meta name="shopify-checkout-api-token" content="tok_12345">
+    </head><body></body></html>
+    """
+    res_meta = detect_ecommerce_platform(meta_html, source_url="https://shop-meta.example.com")
+    assert res_meta.evidence.status == EvidenceStatus.FOUND
+    assert res_meta.platform == PLATFORM_SHOPIFY
+    assert "shopify_meta_checkout_api" in [i.indicator_name for i in res_meta.matched_indicators]
+
+    # Standalone medium payment-button class remains UNVERIFIED
+    btn_html = '<html><body><button class="shopify-payment-button">Buy now</button></body></html>'
+    res_btn = detect_ecommerce_platform(btn_html, source_url="https://shop-btn.example.com")
+    assert res_btn.evidence.status == EvidenceStatus.UNVERIFIED
+    assert res_btn.evidence.confidence < 0.70
+    assert "shopify_payment_button" in [i.indicator_name for i in res_btn.matched_indicators]
+
+    # Negative: prose mentions & wrong meta name must stay NOT_OBSERVED
+    neg_html = """
+    <html><head>
+        <meta name="description" content="Uses shopify-checkout-api-token integration notes">
+    </head><body>
+        <p>The shopify-payment-button class is rendered on checkout buttons.</p>
+    </body></html>
+    """
+    res_neg = detect_ecommerce_platform(neg_html, source_url="https://neg-shop.example.com")
+    assert res_neg.evidence.status == EvidenceStatus.NOT_OBSERVED
+    assert res_neg.matched_indicators == []
+
+
+def test_woocommerce_secondary_and_weak_rules_with_negative_boundaries():
+    """Verify woocommerce_loop_product, wc_block_grid, and wp_content_class rules safely."""
+    for cls_name, expected_indicator in (
+        ("woocommerce-loop-product", "woocommerce_loop_product"),
+        ("wc-block-grid", "wc_block_grid"),
+        ("wp-content", "wp_content_class"),
+    ):
+        res_single = detect_ecommerce_platform(
+            f'<html><body><div class="{cls_name}">Item</div></body></html>',
+            source_url="https://woo-secondary.example.com",
+        )
+        assert res_single.evidence.status == EvidenceStatus.UNVERIFIED
+        assert res_single.evidence.confidence < 0.70
+        assert expected_indicator in [i.indicator_name for i in res_single.matched_indicators]
+
+    # Combining two medium rules reaches FOUND without false prose leakage
+    combined_html = """
+    <html><body>
+        <ul class="wc-block-grid"><li class="woocommerce-loop-product">Hat</li></ul>
+    </body></html>
+    """
+    res_combined = detect_ecommerce_platform(combined_html, source_url="https://woo-combined.example.com")
+    assert res_combined.evidence.status == EvidenceStatus.FOUND
+    assert res_combined.platform == PLATFORM_WOOCOMMERCE
+
+    neg_html = "<html><body><p>Notes on woocommerce-loop-product, wc-block-grid, and wp-content.</p></body></html>"
+    res_neg = detect_ecommerce_platform(neg_html, source_url="https://woo-neg.example.com")
+    assert res_neg.evidence.status == EvidenceStatus.NOT_OBSERVED
+    assert res_neg.matched_indicators == []
+
+
+def test_magento_pub_static_asset_and_negative_boundary():
+    """Verify standalone magento_pub_static_asset stays UNVERIFIED and unrelated paths do not match."""
+    pos_html = """
+    <html><head>
+        <link rel="stylesheet" href="https://store.example.com/pub/static/frontend/Luma/styles.css">
+    </head><body></body></html>
+    """
+    res_pos = detect_ecommerce_platform(pos_html, source_url="https://mage-asset.example.com")
+    assert res_pos.evidence.status == EvidenceStatus.UNVERIFIED
+    assert res_pos.evidence.confidence < 0.70
+    assert "magento_pub_static_asset" in [i.indicator_name for i in res_pos.matched_indicators]
+
+    neg_html = """
+    <html><head>
+        <link rel="stylesheet" href="https://store.example.com/assets/static/styles.css">
+    </head><body><p>Path /pub/static/ mentioned in article text.</p></body></html>
+    """
+    res_neg = detect_ecommerce_platform(neg_html, source_url="https://mage-neg.example.com")
+    assert res_neg.evidence.status == EvidenceStatus.NOT_OBSERVED
+    assert res_neg.matched_indicators == []

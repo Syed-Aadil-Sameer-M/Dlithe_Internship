@@ -577,3 +577,71 @@ def test_pipeline_integration_with_sms_and_reviews():
     assert any(t["category"] == "review" and t["name"] == REVIEW_JUDGEME for t in data_dict["detected_technologies"])
     assert "detected_sms_platforms" not in data_dict
     assert "detected_review_apps" not in data_dict
+
+
+def test_yotpo_widgetsrepository_and_stamped_azure_cdn_scripts_with_negatives():
+    """Verify yotpo_widgetsrepository_script and stamped_azure_cdn positive and negative boundaries."""
+    rev_detector = ReviewAppDetector()
+
+    res_yotpo = rev_detector.detect_from_html(
+        html="<html><body></body></html>",
+        source_url="https://store.example.com/",
+        script_urls=["https://cdn-widgetsrepository.yotpo.com/v1/loader/abc123"],
+    )
+    assert res_yotpo.evidence.status == EvidenceStatus.FOUND
+    assert REVIEW_YOTPO in res_yotpo.detected_platforms
+    assert "yotpo_widgetsrepository_script" in [i.indicator_name for i in res_yotpo.matched_indicators]
+
+    res_stamped = rev_detector.detect_from_html(
+        html="<html><body></body></html>",
+        source_url="https://store.example.com/",
+        script_urls=["https://cdn-stamped-io.azureedge.net/files/widget.min.js"],
+    )
+    assert res_stamped.evidence.status == EvidenceStatus.FOUND
+    assert REVIEW_STAMPED in res_stamped.detected_platforms
+    assert "stamped_azure_cdn" in [i.indicator_name for i in res_stamped.matched_indicators]
+
+    neg_res = rev_detector.detect_from_html(
+        html="<html><body></body></html>",
+        source_url="https://neg.example.com/",
+        script_urls=[
+            "https://evil-cdn-widgetsrepository.yotpo.com/loader.js",
+            "https://not-cdn-stamped-io.azureedge.net/files/widget.min.js",
+            "https://example.com/pixel.js?next=cdn-widgetsrepository.yotpo.com",
+        ],
+    )
+    assert neg_res.evidence.status == EvidenceStatus.NOT_OBSERVED
+    assert neg_res.detected_platforms == []
+
+
+def test_okendo_and_judgeme_generic_weak_classes_remain_unverified_and_respect_boundaries():
+    """Verify weak generic classes map deterministically to UNVERIFIED and ignore lookalike classes."""
+    rev_detector = ReviewAppDetector()
+
+    res_oke = rev_detector.detect_from_html(
+        html='<html><body><div class="oke-reviews-summary">4.8 stars</div></body></html>',
+        source_url="https://store.example.com/",
+    )
+    assert res_oke.evidence.status == EvidenceStatus.UNVERIFIED
+    assert res_oke.evidence.confidence == 0.40
+    assert REVIEW_OKENDO in res_oke.unverified_platforms
+    assert res_oke.detected_technologies == []
+    assert "okendo_generic_class" in [i.indicator_name for i in res_oke.matched_indicators]
+
+    res_jdgm = rev_detector.detect_from_html(
+        html='<html><body><div class="jdgm">Rating box</div></body></html>',
+        source_url="https://store.example.com/",
+    )
+    assert res_jdgm.evidence.status == EvidenceStatus.UNVERIFIED
+    assert res_jdgm.evidence.confidence == 0.40
+    assert REVIEW_JUDGEME in res_jdgm.unverified_platforms
+    assert res_jdgm.detected_technologies == []
+    assert "judgeme_generic_class" in [i.indicator_name for i in res_jdgm.matched_indicators]
+
+    # Lookalike or hyphenated non-widget tokens must remain NOT_OBSERVED
+    neg_res = rev_detector.detect_from_html(
+        html='<html><body><div class="oke-header"></div><div class="joke-reviews"></div><div class="jdgm-custom"></div><div class="myjdgm"></div></body></html>',
+        source_url="https://neg.example.com/",
+    )
+    assert neg_res.evidence.status == EvidenceStatus.NOT_OBSERVED
+    assert neg_res.matched_indicators == []

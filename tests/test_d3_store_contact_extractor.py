@@ -476,3 +476,44 @@ def test_multiple_crawl_records_aggregation():
     assert ig_link is not None
     assert ig_link.url == "https://www.instagram.com/acmecrafts/"
     assert ig_link.source_url == "https://acme.com"
+
+
+def test_social_url_rejects_nul_and_ascii_control_characters():
+    """Control characters in social hrefs (path or query) are rejected without blocking valid links."""
+    html = """
+    <html><body>
+        <a href="https://instagram.com/acme_nul\x00">IG NUL</a>
+        <a href="https://facebook.com/acme_bell\x07">FB BEL</a>
+        <a href="https://x.com/acme_tab\tacct">TW TAB</a>
+        <a href="https://linkedin.com/company/acme\x1f?src=footer\x00">LI Query NUL</a>
+        <a href="https://www.youtube.com/@acme\x7f">YT DEL</a>
+    </body></html>
+    """
+    res = extract_contact_and_social(html, source_url="https://acme.com")
+    assert res.social_links == []
+    for platform in ("instagram", "facebook", "youtube", "twitter", "linkedin"):
+        rec = res.get_social_record(platform)
+        assert rec is not None
+        assert rec.status == EvidenceStatus.NOT_OBSERVED
+        assert rec.value is None
+
+
+def test_social_url_malformed_isolation_preserves_valid_and_dedups_links():
+    """One malformed social link never suppresses valid anchors or contact extraction on the same page."""
+    html = """
+    <html><body>
+        <a href="mailto:hello@acme.com">Email</a>
+        <a href="https://instagram.com/bad\x00handle">IG Bad</a>
+        <a href="https://instagram.com/acme_atelier">IG Good</a>
+        <a href="https://www.instagram.com/acme_atelier/">IG Dup</a>
+        <a href="https://facebook.com/bad\x07">FB Bad</a>
+        <a href="https://x.com/acme_official">Twitter Good</a>
+    </body></html>
+    """
+    res = extract_contact_and_social(html, source_url="https://acme.com")
+    assert res.get("contact_email") == "hello@acme.com"
+    assert [(s.platform, s.url) for s in res.social_links] == [
+        ("instagram", "https://www.instagram.com/acme_atelier/"),
+        ("twitter", "https://x.com/acme_official"),
+    ]
+    assert res.get_social_record("facebook").status == EvidenceStatus.NOT_OBSERVED

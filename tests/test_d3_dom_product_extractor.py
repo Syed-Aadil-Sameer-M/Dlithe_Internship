@@ -670,3 +670,68 @@ def test_intra_page_dedup_keeps_same_title_price_with_different_currencies_separ
         (25.0, "USD"),
         (25.0, "EUR"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("raw_price", "expected_currency", "expected_status"),
+    [
+        ("-5", None, EvidenceStatus.NOT_OBSERVED),
+        ("-5.00", None, EvidenceStatus.NOT_OBSERVED),
+        ("-$5.00", "USD", EvidenceStatus.FOUND),
+        ("$-5.00", "USD", EvidenceStatus.FOUND),
+        ("-₹500", "INR", EvidenceStatus.FOUND),
+        ("€-10.00", "EUR", EvidenceStatus.FOUND),
+    ],
+)
+def test_negative_dom_price_strings_rejected(raw_price, expected_currency, expected_status):
+    """Negative DOM price strings return None numeric price while preserving currency parsing."""
+    price, currency, status = normalize_price_and_currency(raw_price)
+    assert price is None
+    assert currency == expected_currency
+    assert status == expected_status
+
+    html = f"""
+    <html><body>
+      <div class="product-card">
+        <h2 class="product-title">Broken Discount Card</h2>
+        <span class="price">{raw_price}</span>
+      </div>
+    </body></html>
+    """
+    products = DOMProductExtractor().extract_from_html(
+        html,
+        source_url="https://shop.example.com/cards",
+        page_type="collection",
+    )
+    assert len(products) == 1
+    assert products[0].get("product.price") is None
+    price_rec = products[0].get_record("product.price")
+    assert price_rec is not None
+    assert price_rec.status == EvidenceStatus.NOT_OBSERVED
+    assert price_rec.value is None
+    currency_rec = products[0].get_record("product.currency")
+    assert currency_rec is not None
+    assert currency_rec.value == expected_currency
+    assert currency_rec.status == expected_status
+
+
+@pytest.mark.parametrize(
+    ("raw_price", "expected_price", "expected_currency", "expected_status"),
+    [
+        ("0", 0.0, None, EvidenceStatus.NOT_OBSERVED),
+        ("$0.00", 0.0, "USD", EvidenceStatus.FOUND),
+        ("$19.99", 19.99, "USD", EvidenceStatus.FOUND),
+        ("₹500", 500.0, "INR", EvidenceStatus.FOUND),
+        ("€10.00", 10.0, "EUR", EvidenceStatus.FOUND),
+        ("10 - 20", 10.0, None, EvidenceStatus.NOT_OBSERVED),
+        ("$10 - $20", 10.0, "USD", EvidenceStatus.FOUND),
+    ],
+)
+def test_valid_zero_positive_and_range_dom_prices_preserved(
+    raw_price, expected_price, expected_currency, expected_status
+):
+    """Valid zero, positive, currency-prefixed, and range prices continue to parse cleanly."""
+    price, currency, status = normalize_price_and_currency(raw_price)
+    assert price == pytest.approx(expected_price)
+    assert currency == expected_currency
+    assert status == expected_status

@@ -14,6 +14,7 @@ All tests run completely offline without network requests and verify:
 """
 
 from datetime import datetime, timezone
+import json
 import pytest
 
 from scraper_detection.extraction.product_extractor import (
@@ -399,3 +400,60 @@ def test_multiple_json_ld_blocks():
     titles = [p.get("product.title") for p in products]
     assert "Product From Block 1" in titles
     assert "Product From Block 3" in titles
+
+
+@pytest.mark.parametrize(
+    "raw_price",
+    [
+        -5,
+        -5.0,
+        "-5",
+        "-5.00",
+        "-$5.00",
+        "$-5.00",
+        "-₹500",
+        "€-10.00",
+    ],
+)
+def test_negative_json_ld_prices_rejected(raw_price):
+    """Negative numeric and string JSON-LD prices must not become valid or positive prices."""
+    extractor = JSONLDProductExtractor()
+    assert extractor._parse_numeric(raw_price) is None
+
+    payload = {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "name": "Negative Price Item",
+        "offers": {
+            "@type": "Offer",
+            "price": raw_price,
+            "priceCurrency": "USD",
+        },
+    }
+    html = f'<html><script type="application/ld+json">{json.dumps(payload)}</script></html>'
+    products = extract_products_json_ld(html)
+    assert len(products) == 1
+    assert products[0].get("product.price") is None
+    price_rec = products[0].get_record("product.price")
+    assert price_rec is not None
+    assert price_rec.status == EvidenceStatus.NOT_OBSERVED
+    assert price_rec.value is None
+
+
+@pytest.mark.parametrize(
+    ("raw_price", "expected"),
+    [
+        (0, 0.0),
+        (0.0, 0.0),
+        ("0", 0.0),
+        ("$0.00", 0.0),
+        (29.99, 29.99),
+        ("$49.50", 49.50),
+        ("10 - 20", 10.0),
+        ("$10 - $20", 10.0),
+    ],
+)
+def test_valid_zero_positive_and_range_json_ld_prices_preserved(raw_price, expected):
+    """Zero, positive, and range JSON-LD prices remain supported."""
+    extractor = JSONLDProductExtractor()
+    assert extractor._parse_numeric(raw_price) == pytest.approx(expected)
