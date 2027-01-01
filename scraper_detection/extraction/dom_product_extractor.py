@@ -304,6 +304,8 @@ class DOMProductExtractor:
         # 1. Inspect page-level currency clues (meta tags or data attributes)
         page_currency = self._extract_page_currency(soup)
 
+        page_type_norm = page_type.strip().lower() if isinstance(page_type, str) else None
+
         # 2. Identify product card containers
         cards = self._find_product_card_elements(soup)
 
@@ -319,8 +321,20 @@ class DOMProductExtractor:
             if product:
                 products.append(product)
 
+        # Recover sanitized page URL only on explicit single-product detail pages
+        # when the single matched card had no self-link <a> tag.
+        if (
+            page_type_norm in ("product", "product_detail")
+            and len(cards) == 1
+            and len(products) == 1
+        ):
+            self._recover_product_detail_url(
+                products[0],
+                source_url=source_url,
+                observed_at=observed_at,
+            )
+
         # 4. Fallback for single product pages if no cards found
-        page_type_norm = page_type.strip().lower() if isinstance(page_type, str) else None
         if not products and (page_type_norm in ("product", "product_detail", None, "")):
             single_product = self._extract_single_page_product(
                 soup,
@@ -333,6 +347,30 @@ class DOMProductExtractor:
                 products.append(single_product)
 
         return self._deduplicate_products(products)
+
+    def _recover_product_detail_url(
+        self,
+        product: ExtractedProduct,
+        *,
+        source_url: str,
+        observed_at: datetime,
+    ) -> None:
+        """Recover sanitized source_url when a single product-detail card lacks a link."""
+        url_rec = product.records.get("product.url")
+        if url_rec is not None and url_rec.value is not None:
+            return
+        safe_url = sanitize_http_url(source_url)
+        if not safe_url:
+            return
+        product.records["product.url"] = EvidenceRecord(
+            field="product.url",
+            value=safe_url,
+            status=EvidenceStatus.FOUND,
+            source_url=safe_url,
+            observed_at=observed_at,
+            method=EvidenceMethod.DOM,
+            confidence=self.confidence,
+        )
 
     def _deduplicate_products(
         self,
@@ -353,12 +391,13 @@ class DOMProductExtractor:
         url = str(p.get("product.url") or "").strip()
         title = str(p.get("product.title") or "").strip()
         price = str(p.get("product.price") or "").strip()
+        currency = str(p.get("product.currency") or "").strip().upper()
         if url and title:
             return ("url_title", url, title)
         if url:
             return ("url", url)
         if title and price:
-            return ("title_price", title, price)
+            return ("title_price", title, price, currency)
         if title:
             return ("title", title)
         return None
@@ -763,7 +802,7 @@ class DOMProductExtractor:
         records: dict[str, EvidenceRecord] = {}
         values_map: dict[str, Any] = {
             "product.title": title,
-            "product.url": source_url or None,
+            "product.url": sanitize_http_url(source_url) or None,
             "product.price": price,
             "product.currency": curr,
             "product.description": None,

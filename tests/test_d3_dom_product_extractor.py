@@ -554,3 +554,119 @@ def test_evidence_contract_dom_method():
         assert rec.confidence == 0.8
         assert rec.source_url == "https://example.com/test"
         assert rec.observed_at == fixed_time
+
+
+def test_single_product_detail_card_without_self_link_recovers_source_url():
+    """Single card on an explicit product detail page recovers sanitized source_url."""
+    html = """
+    <div class="card thumbnail" itemtype="https://schema.org/Product">
+        <h4 class="title">Acer Aspire 3 A315-51</h4>
+        <span class="price">$436.29</span>
+    </div>
+    """
+    for pt in ("product", "product_detail", " PRODUCT "):
+        rec = CrawlRecordInput(
+            source_url="  https://shop.example.com/product/78  ",
+            canonical_url="https://shop.example.com/product/78",
+            page_type=pt,
+            rendered_html=html,
+            access_state="Accessible",
+            fetch_timestamp="2026-12-01T09:30:00Z",
+        )
+        products = DOMProductExtractor(confidence=0.8).extract_from_crawl_record(rec)
+        assert len(products) == 1
+        url_rec = products[0].get_record("product.url")
+        assert url_rec is not None
+        assert url_rec.value == "https://shop.example.com/product/78"
+        assert url_rec.status == EvidenceStatus.FOUND
+        assert url_rec.method == EvidenceMethod.DOM
+        assert url_rec.confidence == 0.8
+        assert url_rec.source_url == "https://shop.example.com/product/78"
+        assert url_rec.observed_at == datetime(2026, 12, 1, 9, 30, 0, tzinfo=timezone.utc)
+
+    # Unsafe source_url fallback is rejected safely (NOT_OBSERVED)
+    unsafe_products = DOMProductExtractor().extract_from_html(
+        html,
+        source_url="javascript:alert(1)",
+        page_type="product",
+    )
+    assert len(unsafe_products) == 1
+    assert unsafe_products[0].get("product.url") is None
+    assert unsafe_products[0].get_record("product.url").status == EvidenceStatus.NOT_OBSERVED
+
+    # Do NOT infer product-detail URL recovery from URL path alone when page_type is not product/product_detail
+    other_products = DOMProductExtractor().extract_from_html(
+        html,
+        source_url="https://shop.example.com/product/78",
+        page_type="other",
+    )
+    assert len(other_products) == 1
+    assert other_products[0].get("product.url") is None
+    assert other_products[0].get_record("product.url").status == EvidenceStatus.NOT_OBSERVED
+
+
+def test_listing_or_multi_card_without_links_do_not_receive_page_url():
+    """Homepage/collection cards and multi-card pages never borrow the page URL as product.url."""
+    single_card_html = """
+    <div class="product-card">
+        <span class="product-title">Storefront Promo Mug</span>
+        <span class="price">$15.00</span>
+    </div>
+    """
+    for pt in ("homepage", "collection"):
+        prods = DOMProductExtractor().extract_from_html(
+            single_card_html,
+            source_url=f"https://shop.example.com/{pt}",
+            page_type=pt,
+        )
+        assert len(prods) == 1
+        assert prods[0].get("product.url") is None
+        assert prods[0].get_record("product.url").status == EvidenceStatus.NOT_OBSERVED
+
+    multi_card_html = """
+    <div class="product-card">
+        <span class="product-title">Card One</span>
+        <span class="price">$10.00</span>
+    </div>
+    <div class="product-card">
+        <span class="product-title">Card Two</span>
+        <span class="price">$20.00</span>
+    </div>
+    """
+    multi_prods = DOMProductExtractor().extract_from_html(
+        multi_card_html,
+        source_url="https://shop.example.com/product/bundle-1",
+        page_type="product",
+    )
+    assert len(multi_prods) == 2
+    for mp in multi_prods:
+        assert mp.get("product.url") is None
+        assert mp.get_record("product.url").status == EvidenceStatus.NOT_OBSERVED
+
+
+def test_intra_page_dedup_keeps_same_title_price_with_different_currencies_separate():
+    """URL-less cards on one page merge only when title, price AND currency match."""
+    html = """
+    <div class="product-card">
+        <span class="product-title">Gift Card</span>
+        <span class="price">$25.00</span>
+    </div>
+    <div class="product-card">
+        <span class="product-title">Gift Card</span>
+        <span class="price">USD 25.00</span>
+    </div>
+    <div class="product-card">
+        <span class="product-title">Gift Card</span>
+        <span class="price">€25.00</span>
+    </div>
+    """
+    products = DOMProductExtractor().extract_from_html(
+        html,
+        source_url="https://shop.example.com/cards",
+        page_type="collection",
+    )
+    assert len(products) == 2
+    assert [(p.get("product.price"), p.get("product.currency")) for p in products] == [
+        (25.0, "USD"),
+        (25.0, "EUR"),
+    ]

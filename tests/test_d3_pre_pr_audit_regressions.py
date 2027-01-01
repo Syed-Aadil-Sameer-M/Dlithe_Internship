@@ -355,3 +355,339 @@ def test_untrusted_non_http_product_urls_rejected_in_jsonld_and_dom() -> None:
     assert d_by_title["DOM JS Card"] is None
     assert d_by_title["DOM VBS Card"] is None
     assert d_by_title["DOM Valid Card"] == "https://shop.example.com/products/dom-valid"
+
+
+def test_cross_page_product_dedup_recovers_detail_url_and_upgrades_truncated_titles() -> None:
+    """Homepage cards merge with detail pages (schema.org/Product card without self-link) and upgrade truncated titles."""
+    home_html = """
+    <html><head><title>Laptop Demo</title></head><body>
+        <div class="card thumbnail">
+            <a class="title" href="/test-sites/e-commerce/allinone/product/78">Acer Aspire 3...</a>
+            <span class="price">$436.29</span>
+        </div>
+        <div class="card thumbnail">
+            <a class="title" href="/test-sites/e-commerce/allinone/product/88">Acer Aspire ES\u2026</a>
+            <span class="price">$485.90</span>
+        </div>
+        <div class="card thumbnail">
+            <a class="title" href="/test-sites/e-commerce/allinone/product/112">Dell Latitude...</a>
+            <span class="price">$1144.40</span>
+        </div>
+    </body></html>
+    """
+    prod_78_html = """
+    <html><body>
+        <div class="card thumbnail" itemtype="https://schema.org/Product">
+            <h4 class="title">Acer Aspire 3 A315-51</h4>
+            <span class="price">$436.29</span>
+        </div>
+    </body></html>
+    """
+    prod_112_html = """
+    <html><head>
+        <script type="application/ld+json">
+        {
+            "@context": "https://schema.org",
+            "@type": "Product",
+            "name": "Dell Latitude 5580",
+            "description": "15.6 inch business laptop",
+            "url": "https://webscraper.io/test-sites/e-commerce/allinone/product/112",
+            "offers": {
+                "@type": "Offer",
+                "price": "1144.40",
+                "priceCurrency": "USD",
+                "availability": "https://schema.org/InStock"
+            }
+        }
+        </script>
+    </head><body></body></html>
+    """
+    records = [
+        _Record(
+            canonical_url="https://webscraper.io/test-sites/e-commerce/allinone",
+            source_url="https://webscraper.io/test-sites/e-commerce/allinone",
+            page_type="homepage",
+            rendered_html=home_html,
+        ),
+        _Record(
+            canonical_url="https://webscraper.io/test-sites/e-commerce/allinone/product/78",
+            source_url="https://webscraper.io/test-sites/e-commerce/allinone/product/78",
+            page_type="product",
+            rendered_html=prod_78_html,
+        ),
+        _Record(
+            canonical_url="https://webscraper.io/test-sites/e-commerce/allinone/product/112",
+            source_url="https://webscraper.io/test-sites/e-commerce/allinone/product/112",
+            page_type="product",
+            rendered_html=prod_112_html,
+        ),
+    ]
+    res = extract_store_data({"base_url": "https://webscraper.io/test-sites/e-commerce/allinone", "records": records})
+    assert len(res.products) == 3
+    assert res.statistics.sample_size == 3
+    assert res.statistics.priced_sample_size == 3
+    assert res.statistics.price_min == 436.29
+    assert res.statistics.price_max == 1144.40
+
+    by_url = {p.get("product.url"): p for p in res.products}
+    p78 = by_url["https://webscraper.io/test-sites/e-commerce/allinone/product/78"]
+    p78_title = p78.get_record("product.title")
+    p78_url = p78.get_record("product.url")
+    assert p78_title.value == "Acer Aspire 3 A315-51"
+    assert p78_title.status == EvidenceStatus.FOUND
+    assert p78_title.method == EvidenceMethod.DOM
+    assert p78_title.confidence == 0.8
+    assert p78_title.source_url == "https://webscraper.io/test-sites/e-commerce/allinone/product/78"
+    assert p78_url.source_url == "https://webscraper.io/test-sites/e-commerce/allinone"
+
+    p88 = by_url["https://webscraper.io/test-sites/e-commerce/allinone/product/88"]
+    assert p88.get("product.title") == "Acer Aspire ES\u2026"
+    assert p88.get_record("product.title").source_url == "https://webscraper.io/test-sites/e-commerce/allinone"
+
+    p112 = by_url["https://webscraper.io/test-sites/e-commerce/allinone/product/112"]
+    p112_title = p112.get_record("product.title")
+    p112_price = p112.get_record("product.price")
+    p112_desc = p112.get_record("product.description")
+    assert p112_title.value == "Dell Latitude 5580"
+    assert p112_title.status == EvidenceStatus.FOUND
+    assert p112_title.method == EvidenceMethod.JSON_LD
+    assert p112_title.confidence == 1.0
+    assert p112_title.source_url == "https://webscraper.io/test-sites/e-commerce/allinone/product/112"
+    assert p112_price.method == EvidenceMethod.JSON_LD
+    assert p112_price.confidence == 1.0
+    assert p112_desc.value == "15.6 inch business laptop"
+    assert p112_desc.method == EvidenceMethod.JSON_LD
+    assert p112_desc.source_url == "https://webscraper.io/test-sites/e-commerce/allinone/product/112"
+    assert p112.get("product.availability") == "https://schema.org/InStock"
+
+    # Reverse order: detail page first, truncated homepage card second must NOT overwrite full detail fields
+    res_rev = extract_store_data({"base_url": "https://webscraper.io/test-sites/e-commerce/allinone", "records": list(reversed(records))})
+    assert len(res_rev.products) == 3
+    by_url_rev = {p.get("product.url"): p for p in res_rev.products}
+    assert by_url_rev["https://webscraper.io/test-sites/e-commerce/allinone/product/78"].get("product.title") == "Acer Aspire 3 A315-51"
+    assert by_url_rev["https://webscraper.io/test-sites/e-commerce/allinone/product/78"].get_record("product.title").source_url == "https://webscraper.io/test-sites/e-commerce/allinone/product/78"
+    p112_rev = by_url_rev["https://webscraper.io/test-sites/e-commerce/allinone/product/112"]
+    assert p112_rev.get("product.title") == "Dell Latitude 5580"
+    assert p112_rev.get_record("product.title").method == EvidenceMethod.JSON_LD
+    assert p112_rev.get_record("product.title").confidence == 1.0
+    assert p112_rev.get("product.description") == "15.6 inch business laptop"
+
+
+def test_cross_page_dedup_keeps_distinct_urls_queries_and_no_url_cards_separate() -> None:
+    """Distinct URLs, query parameters, similar titles, and distinct no-URL cards must never merge."""
+    # 1. Similar titles on different URLs + query-parameterized variants
+    collection_html = """
+    <html><body>
+        <div class="product-card">
+            <a class="product-title" href="/products/laptop?variant=1">Pro Laptop 14</a>
+            <span class="price">$999.00</span>
+        </div>
+        <div class="product-card">
+            <a class="product-title" href="/products/laptop?variant=2">Pro Laptop 14</a>
+            <span class="price">$1099.00</span>
+        </div>
+        <div class="product-card">
+            <a class="product-title" href="/products/laptop-15">Pro Laptop 15</a>
+            <span class="price">$999.00</span>
+        </div>
+        <div class="product-card">
+            <span class="product-title">Offline Voucher</span>
+            <span class="price">$25.00</span>
+        </div>
+        <div class="product-card">
+            <span class="product-title">Offline Voucher</span>
+            <span class="price">$50.00</span>
+        </div>
+        <div class="product-card">
+            <span class="product-title">Gift Box</span>
+            <span class="price">$25.00</span>
+        </div>
+    </body></html>
+    """
+    res = extract_store_data(
+        {
+            "base_url": "https://variants.example.com",
+            "records": [
+                _Record(
+                    canonical_url="https://variants.example.com/collections/all",
+                    source_url="https://variants.example.com/collections/all",
+                    page_type="collection",
+                    rendered_html=collection_html,
+                ),
+            ],
+        }
+    )
+    assert len(res.products) == 6
+    urls = [p.get("product.url") for p in res.products if p.get("product.url")]
+    assert urls == [
+        "https://variants.example.com/products/laptop?variant=1",
+        "https://variants.example.com/products/laptop?variant=2",
+        "https://variants.example.com/products/laptop-15",
+    ]
+    no_url_items = [(p.get("product.title"), p.get("product.price")) for p in res.products if not p.get("product.url")]
+    assert no_url_items == [
+        ("Offline Voucher", 25.0),
+        ("Offline Voucher", 50.0),
+        ("Gift Box", 25.0),
+    ]
+
+
+def test_cross_page_offer_enrichment_keeps_price_currency_discount_coherent() -> None:
+    """Offer fields merge atomically across pages so price, currency, and discount never desynchronize."""
+    ts_card = "2026-12-10T10:00:00Z"
+    ts_detail = "2026-12-10T10:05:00Z"
+    dt_card = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+    dt_detail = datetime(2026, 12, 10, 10, 5, tzinfo=timezone.utc)
+
+    # 1. DOM FOUND price+currency followed by JSON-LD currency-only (no price) -> keep DOM offer intact
+    dom_found_card = """
+    <div class="product-card">
+        <a class="product-title" href="/products/lamp">Desk Lamp</a>
+        <span class="price">$100.00</span>
+    </div>
+    """
+    jsonld_currency_only = """
+    <html><head><script type="application/ld+json">
+    {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "name": "Desk Lamp",
+        "url": "https://offer-shop.example.com/products/lamp",
+        "offers": {"@type": "Offer", "priceCurrency": "EUR"}
+    }
+    </script></head><body></body></html>
+    """
+    r_dom = _Record("https://offer-shop.example.com/", "https://offer-shop.example.com/", "homepage", rendered_html=dom_found_card, fetch_timestamp=ts_card)
+    r_jld_curr = _Record("https://offer-shop.example.com/products/lamp", "https://offer-shop.example.com/products/lamp", "product", rendered_html=jsonld_currency_only, fetch_timestamp=ts_detail)
+
+    for ordered in ([r_dom, r_jld_curr], [r_jld_curr, r_dom]):
+        res = extract_store_data({"base_url": "https://offer-shop.example.com", "records": ordered})
+        assert len(res.products) == 1
+        p = res.products[0]
+        assert p.get("product.price") == 100.0
+        assert p.get("product.currency") == "USD"
+        assert p.get_record("product.price").method == EvidenceMethod.DOM
+        assert p.get_record("product.currency").method == EvidenceMethod.DOM
+        assert p.get_record("product.currency").source_url == "https://offer-shop.example.com/"
+        assert p.get_record("product.currency").observed_at == dt_card
+        assert res.statistics.price_min == 100.0
+        assert res.statistics.price_currency == "USD"
+
+    # 2. UNVERIFIED currency ("kr") + price 450 followed by FOUND price 499 + FOUND currency "SEK"
+    #    -> atomically adopt BOTH 499 and SEK (never pair 450 with SEK)
+    dom_unverified_card = """
+    <div class="product-card">
+        <a class="product-title" href="/products/chair">Nordic Chair</a>
+        <span class="price">kr 450</span>
+    </div>
+    """
+    dom_found_detail = """
+    <html><head><meta itemprop="priceCurrency" content="SEK"></head><body>
+    <div class="product-card">
+        <h2 class="product-title">Nordic Chair</h2>
+        <span class="price">kr 499</span>
+    </div>
+    </body></html>
+    """
+    r_unv = _Record("https://offer-shop.example.com/col", "https://offer-shop.example.com/col", "collection", rendered_html=dom_unverified_card, fetch_timestamp=ts_card)
+    r_found = _Record("https://offer-shop.example.com/products/chair", "https://offer-shop.example.com/products/chair", "product", rendered_html=dom_found_detail, fetch_timestamp=ts_detail)
+
+    for ordered in ([r_unv, r_found], [r_found, r_unv]):
+        res2 = extract_store_data({"base_url": "https://offer-shop.example.com", "records": ordered})
+        assert len(res2.products) == 1
+        p2 = res2.products[0]
+        assert p2.get("product.price") == 499.0
+        assert p2.get("product.currency") == "SEK"
+        assert p2.get_record("product.price").source_url == "https://offer-shop.example.com/products/chair"
+        assert p2.get_record("product.price").observed_at == dt_detail
+        assert p2.get_record("product.currency").status == EvidenceStatus.FOUND
+        assert p2.get_record("product.currency").source_url == "https://offer-shop.example.com/products/chair"
+        assert res2.statistics.price_min == 499.0
+        assert res2.statistics.price_currency == "SEK"
+
+    # 3. Existing DOM price + original_price + discount_price followed by JSON-LD price without original/discount
+    #    -> atomic upgrade removes stale DOM discount fields instead of leaving contradictory amounts
+    dom_sale_card = """
+    <div class="product-card">
+        <a class="product-title" href="/products/coat">Wool Coat</a>
+        <del>$120.00</del>
+        <span class="sale-price">$99.00</span>
+    </div>
+    """
+    jsonld_full_offer = """
+    <html><head><script type="application/ld+json">
+    {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "name": "Wool Coat",
+        "url": "https://offer-shop.example.com/products/coat",
+        "offers": {"@type": "Offer", "price": "110.00", "priceCurrency": "USD"}
+    }
+    </script></head><body></body></html>
+    """
+    r_sale = _Record("https://offer-shop.example.com/", "https://offer-shop.example.com/", "homepage", rendered_html=dom_sale_card, fetch_timestamp=ts_card)
+    r_jld_price = _Record("https://offer-shop.example.com/products/coat", "https://offer-shop.example.com/products/coat", "product", rendered_html=jsonld_full_offer, fetch_timestamp=ts_detail)
+
+    for ordered in ([r_sale, r_jld_price], [r_jld_price, r_sale]):
+        res3 = extract_store_data({"base_url": "https://offer-shop.example.com", "records": ordered})
+        assert len(res3.products) == 1
+        p3 = res3.products[0]
+        assert p3.get("product.price") == 110.0
+        assert p3.get("product.currency") == "USD"
+        assert p3.get_record("product.price").method == EvidenceMethod.JSON_LD
+        assert p3.get_record("product.price").confidence == 1.0
+        assert p3.get_record("product.price").source_url == "https://offer-shop.example.com/products/coat"
+        assert p3.get("product.original_price") is None
+        assert p3.get_record("product.original_price").status == EvidenceStatus.NOT_OBSERVED
+        assert p3.get("product.discount_price") is None
+        assert p3.get_record("product.discount_price").status == EvidenceStatus.NOT_OBSERVED
+
+
+def test_cross_page_url_less_products_not_merged_and_url_case_preservation() -> None:
+    """URL-less items on separate CrawlRecords stay separate; case-sensitive path/query distinctions survive."""
+    page_a = """
+    <div class="product-card">
+        <span class="product-title">Gift Box</span>
+        <span class="price">$25.00</span>
+    </div>
+    <div class="product-card">
+        <a class="product-title" href="HTTPS://CaseShop.EXAMPLE.COM/Products/ItemA?sku=AbC">Upper Case SKU</a>
+        <span class="price">$40.00</span>
+    </div>
+    """
+    page_b = """
+    <div class="product-card">
+        <span class="product-title">Gift Box</span>
+        <span class="price">$25.00</span>
+    </div>
+    <div class="product-card">
+        <a class="product-title" href="/Products/ItemA?sku=abc">Lower Case Query</a>
+        <span class="price">$42.00</span>
+    </div>
+    <div class="product-card">
+        <a class="product-title" href="/products/itema?sku=AbC">Lower Case Path</a>
+        <span class="price">$44.00</span>
+    </div>
+    <div class="product-card">
+        <a class="product-title" href="https://caseshop.example.com/Products/ItemA?sku=AbC">Duplicate Host Case</a>
+        <span class="price">$40.00</span>
+    </div>
+    """
+    res = extract_store_data(
+        {
+            "base_url": "https://caseshop.example.com",
+            "records": [
+                _Record("https://caseshop.example.com/home", "https://caseshop.example.com/home", "homepage", rendered_html=page_a),
+                _Record("https://caseshop.example.com/col", "https://caseshop.example.com/col", "collection", rendered_html=page_b),
+            ],
+        }
+    )
+    # 2 separate URL-less "Gift Box" records + 3 distinct URL variants (duplicate host-case merged cleanly)
+    assert len(res.products) == 5
+    no_url = [p for p in res.products if p.get("product.url") is None]
+    assert len(no_url) == 2
+    assert no_url[0].get_record("product.title").source_url == "https://caseshop.example.com/home"
+    assert no_url[1].get_record("product.title").source_url == "https://caseshop.example.com/col"
+
+    url_titles = [p.get("product.title") for p in res.products if p.get("product.url") is not None]
+    assert url_titles == ["Upper Case SKU", "Lower Case Query", "Lower Case Path"]

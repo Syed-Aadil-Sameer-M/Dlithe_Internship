@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Iterable, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
@@ -78,6 +79,57 @@ from scraper_detection.schemas.evidence import (
     parse_http_url,
     status_to_db_value,
 )
+
+
+_PRODUCT_OFFER_FIELDS: tuple[str, ...] = (
+    "product.price",
+    "product.currency",
+    "product.original_price",
+    "product.discount_price",
+)
+
+
+def _rec_has_found(rec: EvidenceRecord | None) -> bool:
+    return rec is not None and rec.status == EvidenceStatus.FOUND and rec.value is not None
+
+
+def _rec_has_value(rec: EvidenceRecord | None) -> bool:
+    return (
+        rec is not None
+        and rec.status in (EvidenceStatus.FOUND, EvidenceStatus.UNVERIFIED)
+        and rec.value is not None
+    )
+
+
+def _rec_is_missing(rec: EvidenceRecord | None) -> bool:
+    return rec is None or rec.status == EvidenceStatus.NOT_OBSERVED or rec.value is None
+
+
+def _normalize_product_url(raw_url: str) -> str:
+    """Normalize scheme and hostname to lowercase while preserving path/query case."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    if not parsed.scheme or not parsed.netloc:
+        return cleaned
+    scheme = parsed.scheme.lower()
+    try:
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        host = parsed.netloc.lower()
+        port = None
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        netloc = f"{host}:{port}"
+    else:
+        netloc = host or parsed.netloc.lower()
+    return urlunsplit((scheme, netloc, parsed.path, parsed.query, ""))
 
 
 @dataclass
@@ -778,7 +830,7 @@ class D3ExtractionPipeline:
     ) -> list[ExtractedProduct]:
         """Extract products from accessible records, prioritizing JSON-LD over DOM."""
         combined_products: list[ExtractedProduct] = []
-        seen_identities: set[tuple[str, ...]] = set()
+        seen_index: dict[tuple[str, ...], int] = {}
 
         for rec in records:
             # Check access state
@@ -798,62 +850,206 @@ class D3ExtractionPipeline:
                 if isinstance(page_type, Enum)
                 else str(page_type or "")
             )
-            if page_type_str.strip().lower() in ("about", "contact"):
+            page_type_norm = page_type_str.strip().lower()
+            if page_type_norm in ("about", "contact"):
                 continue
 
             rec_soup = _soups.get(id(rec)) if _soups is not None else None
 
-            # Step A: Try JSON-LD extraction
-            json_ld_prods = self.json_ld_extractor.extract_from_crawl_record(
+            # Step A: Try JSON-LD extraction, otherwise fall back to DOM product extraction
+            page_products = self.json_ld_extractor.extract_from_crawl_record(
                 rec, _soup=rec_soup
             )
             if parse_errors_out is not None:
                 parse_errors_out.extend(getattr(self.json_ld_extractor, "last_parse_errors", []))
 
-            # Step B: If JSON-LD found products, accept them
-            if json_ld_prods:
-                for p in json_ld_prods:
-                    key = self._product_identity_key(p)
-                    if key is None or key not in seen_identities:
-                        if key is not None:
-                            seen_identities.add(key)
-                        combined_products.append(p)
-            else:
-                # Step C: Fall back to DOM product extraction
-                dom_prods = self.dom_product_extractor.extract_from_crawl_record(
+            if not page_products:
+                page_products = self.dom_product_extractor.extract_from_crawl_record(
                     rec, _soup=rec_soup
                 )
-                for p in dom_prods:
-                    key = self._product_identity_key(p)
-                    if key is None or key not in seen_identities:
-                        if key is not None:
-                            seen_identities.add(key)
-                        combined_products.append(p)
+
+            for p in page_products:
+                key = self._product_identity_key(p)
+                if key is None:
+                    # Do not deduplicate URL-less products across separate CrawlRecords
+                    combined_products.append(p)
+                elif key in seen_index:
+                    self._enrich_matched_product(
+                        combined_products[seen_index[key]],
+                        p,
+                        incoming_page_type=page_type_norm,
+                    )
+                else:
+                    seen_index[key] = len(combined_products)
+                    combined_products.append(p)
 
         return combined_products
+
+    def _enrich_matched_product(
+        self,
+        existing: ExtractedProduct,
+        incoming: ExtractedProduct,
+        *,
+        incoming_page_type: str = "",
+    ) -> None:
+        """Enrich an existing URL-matched product record coherently without splitting offers."""
+        is_detail_page = incoming_page_type in ("product", "product_detail")
+
+        self._merge_product_offer(existing, incoming)
+
+        for field_name, cand_rec in incoming.records.items():
+            if field_name in _PRODUCT_OFFER_FIELDS:
+                continue
+
+            cur_rec = existing.records.get(field_name)
+            if cur_rec is None:
+                existing.records[field_name] = cand_rec
+                continue
+
+            if _rec_is_missing(cur_rec):
+                if _rec_has_value(cand_rec):
+                    existing.records[field_name] = cand_rec
+                continue
+
+            if (
+                cur_rec.status != EvidenceStatus.FOUND
+                and cand_rec.status == EvidenceStatus.FOUND
+                and cand_rec.value is not None
+            ):
+                existing.records[field_name] = cand_rec
+                continue
+
+            if cand_rec.status != EvidenceStatus.FOUND or cand_rec.value is None:
+                continue
+
+            if field_name == "product.title":
+                cur_title = str(cur_rec.value).strip()
+                cand_title = str(cand_rec.value).strip()
+                cur_truncated = cur_title.endswith(("...", "\u2026"))
+                cand_truncated = cand_title.endswith(("...", "\u2026"))
+                if cand_truncated:
+                    continue
+                if cur_truncated and (
+                    is_detail_page
+                    or cand_rec.method == EvidenceMethod.JSON_LD
+                    or len(cand_title) >= len(cur_title.rstrip(".\u2026 "))
+                ):
+                    existing.records[field_name] = cand_rec
+                elif (
+                    cand_rec.method == EvidenceMethod.JSON_LD
+                    and cur_rec.method != EvidenceMethod.JSON_LD
+                ):
+                    existing.records[field_name] = cand_rec
+                continue
+
+            if (
+                cand_rec.method == EvidenceMethod.JSON_LD
+                and cur_rec.method != EvidenceMethod.JSON_LD
+            ):
+                existing.records[field_name] = cand_rec
+
+    def _merge_product_offer(
+        self,
+        existing: ExtractedProduct,
+        incoming: ExtractedProduct,
+    ) -> None:
+        """Merge price/currency/discount offer fields atomically to keep provenance and amounts coherent."""
+        cur_price = existing.records.get("product.price")
+        cur_curr = existing.records.get("product.currency")
+        cand_price = incoming.records.get("product.price")
+        cand_curr = incoming.records.get("product.currency")
+
+        cur_has_price = _rec_has_value(cur_price)
+        cur_has_offer = cur_has_price or _rec_has_value(cur_curr)
+        cand_has_price = _rec_has_found(cand_price)
+        cand_has_curr = _rec_has_found(cand_curr)
+
+        def _adopt_incoming_offer() -> None:
+            for fld in _PRODUCT_OFFER_FIELDS:
+                if fld in incoming.records:
+                    existing.records[fld] = incoming.records[fld]
+
+        # Ensure all offer slots exist if missing on existing
+        for fld in _PRODUCT_OFFER_FIELDS:
+            if fld not in existing.records and fld in incoming.records:
+                existing.records[fld] = incoming.records[fld]
+
+        if not cur_has_offer:
+            if cand_has_price or _rec_has_value(cand_curr):
+                _adopt_incoming_offer()
+            return
+
+        # Never adopt an incoming currency independently when incoming observed no price
+        # and existing already holds a price (avoids mixing DOM price + JSON-LD currency).
+        if not cand_has_price:
+            if not cur_has_price and _rec_has_found(cand_curr) and not _rec_has_found(cur_curr):
+                existing.records["product.currency"] = cand_curr  # type: ignore[assignment]
+            return
+
+        cur_coherent_found = _rec_has_found(cur_price) and _rec_has_found(cur_curr)
+        cand_coherent_found = cand_has_price and cand_has_curr
+
+        # Coherent incoming FOUND price+currency upgrades incomplete/UNVERIFIED offers atomically,
+        # or upgrades non-JSON-LD offers to JSON-LD without leaving stale original/discount prices.
+        if cand_coherent_found:
+            if not cur_coherent_found:
+                _adopt_incoming_offer()
+                return
+            if (
+                cand_price is not None
+                and cand_price.method == EvidenceMethod.JSON_LD
+                and (cur_price is None or cur_price.method != EvidenceMethod.JSON_LD)
+            ):
+                _adopt_incoming_offer()
+                return
+
+            # Same-method coherent offer: only fill missing discount/original pair if price & currency match
+            if (
+                cur_price is not None
+                and cur_curr is not None
+                and cand_price is not None
+                and cand_curr is not None
+                and cur_price.value == cand_price.value
+                and str(cur_curr.value).strip().upper() == str(cand_curr.value).strip().upper()
+            ):
+                cur_orig = existing.records.get("product.original_price")
+                cur_disc = existing.records.get("product.discount_price")
+                cand_orig = incoming.records.get("product.original_price")
+                cand_disc = incoming.records.get("product.discount_price")
+                if _rec_is_missing(cur_orig) and _rec_is_missing(cur_disc) and (
+                    _rec_has_found(cand_orig) or _rec_has_found(cand_disc)
+                ):
+                    if cand_orig is not None:
+                        existing.records["product.original_price"] = cand_orig
+                    if cand_disc is not None:
+                        existing.records["product.discount_price"] = cand_disc
+            return
+
+        # Incoming has FOUND price without FOUND currency: only adopt if existing also lacked FOUND currency
+        if not _rec_has_found(cur_curr) and (
+            not cur_has_price
+            or (
+                cand_price is not None
+                and cand_price.method == EvidenceMethod.JSON_LD
+                and (cur_price is None or cur_price.method != EvidenceMethod.JSON_LD)
+                and _rec_is_missing(cur_curr)
+            )
+        ):
+            _adopt_incoming_offer()
 
     def _product_identity_key(
         self,
         p: ExtractedProduct,
     ) -> tuple[str, ...] | None:
-        """Derive identity key for deduplicating products across pages."""
+        """Derive cross-page identity key strictly from normalized product.url."""
         url_rec = p.records.get("product.url")
-        url_val = (
-            url_rec.value.strip().lower()
+        raw_url = (
+            url_rec.value.strip()
             if url_rec and isinstance(url_rec.value, str) and url_rec.value.strip()
             else None
         )
-        if url_val:
-            return ("url", url_val)
-
-        title_rec = p.records.get("product.title")
-        title_val = (
-            title_rec.value.strip().lower()
-            if title_rec and isinstance(title_rec.value, str) and title_rec.value.strip()
-            else None
-        )
-        if title_val:
-            return ("title", title_val)
+        if raw_url:
+            return ("url", _normalize_product_url(raw_url))
 
         return None
 

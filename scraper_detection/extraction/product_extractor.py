@@ -193,12 +193,13 @@ class JSONLDProductExtractor:
         url = str(p.get("product.url") or "").strip()
         title = str(p.get("product.title") or "").strip()
         price = str(p.get("product.price") or "").strip()
+        currency = str(p.get("product.currency") or "").strip().upper()
         if url and title:
             return ("url_title", url, title)
         if url:
             return ("url", url)
         if title and price:
-            return ("title_price", title, price)
+            return ("title_price", title, price, currency)
         if title:
             return ("title", title)
         return None
