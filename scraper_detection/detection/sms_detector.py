@@ -1,0 +1,597 @@
+"""SMS Platform Detector (Developer 3 - Scraping & Detection, Day 9).
+
+Deterministic SMS marketing platform detection for SMSBump using observable
+public script URLs, DOM elements, data attributes, and embed markers.
+Strictly adheres to the EvidenceRecord contract:
+- Public script and embed markers represent detectable integration presence,
+  NOT proof of active store configuration or active SMS campaign usage.
+- Output is evidence-qualified with conservative confidence scores.
+- Generic occurrences of words like "sms" or "smsbump" in arbitrary page text
+  are strictly ignored to prevent false positives.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Iterable, Sequence
+
+from bs4 import BeautifulSoup
+
+from scraper_detection._html_utils import (
+    get_record_field,
+    get_record_url,
+    has_accessible_capture,
+    matches_pattern,
+)
+from scraper_detection.detection._utils import (
+    collect_dom_signals,
+    extract_url_match_target,
+)
+from scraper_detection.schemas.evidence import (
+    DetectedTechnologyRecord,
+    EvidenceMethod,
+    EvidenceRecord,
+    EvidenceStatus,
+    confidence_to_tier,
+    map_access_state,
+    parse_iso_timestamp,
+)
+
+SMS_SMSBUMP = "SMSBump"
+
+DETECTOR_VERSION = "1.0"
+RULE_VERSION = "1.0"
+
+
+@dataclass(frozen=True)
+class SMSFingerprintRule:
+    """Definition of an SMS tool fingerprint rule."""
+
+    platform: str
+    signal_type: str  # "script_url", "dom_element", "inline_script", "dom_attribute"
+    indicator_name: str
+    pattern: str
+    strength: str = "strong"  # "strong", "medium", "weak"
+    is_regex: bool = True
+    method: EvidenceMethod = EvidenceMethod.URL
+
+
+@dataclass(frozen=True)
+class SMSFingerprintIndicator:
+    """Represents a single matched SMS fingerprint indicator with full provenance."""
+
+    platform: str
+    signal_type: str
+    indicator_name: str
+    matched_value: str
+    strength: str
+    method: EvidenceMethod
+    source_url: str = ""
+    observed_at: datetime | None = None
+    active_usage_proved: bool = False  # Client-side markers do not prove active campaign usage
+
+
+# Structured rule definitions for SMSBump
+SMS_RULES: tuple[SMSFingerprintRule, ...] = (
+    # Script URL markers
+    SMSFingerprintRule(
+        SMS_SMSBUMP, "script_url", "smsbump_cdn_script",
+        r"(?:^|\.)(?:cdn\.)?smsbump\.com/(?:shopify|assets|view|widget|js)/",
+    ),
+    SMSFingerprintRule(
+        SMS_SMSBUMP, "script_url", "smsbump_vendor_script",
+        r"(?:^|\.)(?:cdn\.)?smsbump\.com(?:/|$)",
+    ),
+    SMSFingerprintRule(
+        SMS_SMSBUMP, "script_url", "smsbump_yotpo_script",
+        r"(?:^|\.)sms-?bump\.yotpo\.com(?:/|$)",
+    ),
+    # DOM Element / Container markers
+    SMSFingerprintRule(
+        SMS_SMSBUMP, "dom_element", "smsbump_form_widget",
+        r"(?<![a-zA-Z0-9_-])smsbump-(?:subscription-form|checkout|widget|embed-form|floating-widget)(?![a-zA-Z0-9_-])",
+        method=EvidenceMethod.DOM,
+    ),
+    SMSFingerprintRule(
+        SMS_SMSBUMP, "dom_attribute", "smsbump_data_attribute",
+        r"data-smsbump(?:-[a-z0-9_-]+)?",
+        method=EvidenceMethod.DOM,
+    ),
+    # Inline scripts / Global variables
+    SMSFingerprintRule(
+        SMS_SMSBUMP, "inline_script", "smsbump_init_call",
+        r"(?:smsbump\s*\.\s*(?:init|track|showForm)\b|window\s*\.\s*smsbump\b|SMSBump\s*\.\s*init\b)",
+        strength="medium",
+        method=EvidenceMethod.REGEX,
+    ),
+    # Weak DOM markers
+    SMSFingerprintRule(
+        SMS_SMSBUMP, "dom_element", "smsbump_generic_class",
+        r"(?<![a-zA-Z0-9_-])smsbump(?![a-zA-Z0-9_-])",
+        strength="weak",
+        method=EvidenceMethod.DOM,
+    ),
+)
+
+
+@dataclass
+class SMSDetectionResult:
+    """Outcome of SMS platform detection containing evidence and matched indicators."""
+
+    evidence: EvidenceRecord
+    detected_platforms: list[str] = field(default_factory=list)
+    unverified_platforms: list[str] = field(default_factory=list)
+    matched_indicators: list[SMSFingerprintIndicator] = field(default_factory=list)
+    confidence_breakdown: dict[str, Any] = field(default_factory=dict)
+    records: dict[str, EvidenceRecord] = field(default_factory=dict)
+    detected_technologies: list[DetectedTechnologyRecord] = field(default_factory=list)
+    active_usage_proved: bool = False
+    evidence_qualification: str = ""
+    raw_indicators: list[SMSFingerprintIndicator] = field(default_factory=list)
+    detector_version: str = DETECTOR_VERSION
+    rule_version: str = RULE_VERSION
+
+    def to_evidence(self) -> EvidenceRecord:
+        return self.evidence
+
+    def to_evidence_list(self) -> list[EvidenceRecord]:
+        return list(self.records.values())
+
+    def to_detected_technologies(self) -> list[DetectedTechnologyRecord]:
+        return list(self.detected_technologies)
+
+    def get_technology(self, platform_name: str) -> DetectedTechnologyRecord | None:
+        for tech in self.detected_technologies:
+            if tech.name.lower() == platform_name.lower():
+                return tech
+        return None
+
+    @property
+    def is_found(self) -> bool:
+        return self.evidence.status == EvidenceStatus.FOUND
+
+    def is_platform_detected(self, platform_name: str) -> bool:
+        return platform_name in self.detected_platforms
+
+
+class SMSDetector:
+    """Deterministic, conservative SMS platform detector for SMSBump."""
+
+    def __init__(self, rules: Sequence[SMSFingerprintRule] = SMS_RULES) -> None:
+        self.rules = tuple(rules)
+
+    def detect_from_html(
+        self,
+        html: str,
+        source_url: str = "",
+        observed_at: datetime | None = None,
+        script_urls: Sequence[str] | None = None,
+        *,
+        _soup: BeautifulSoup | None = None,
+    ) -> SMSDetectionResult:
+        """Detect SMS platforms from HTML and script URLs."""
+        if observed_at is None:
+            observed_at = datetime.now(timezone.utc)
+
+        if not html or not html.strip():
+            if not script_urls:
+                return self._build_status_result(
+                    EvidenceStatus.NOT_OBSERVED, source_url, observed_at,
+                    "No content or signals available for inspection",
+                )
+
+        soup = _soup if _soup is not None else BeautifulSoup(html or "", "html.parser")
+        matched = self._collect_matched_indicators(
+            soup=soup,
+            raw_html=html or "",
+            extra_script_urls=script_urls,
+            source_url=source_url,
+            observed_at=observed_at,
+        )
+
+        return self._evaluate_sms_scores(
+            matched_indicators=matched,
+            source_url=source_url,
+            observed_at=observed_at,
+            raw_indicators=matched,
+        )
+
+    def detect_from_crawl_record(
+        self,
+        record: Any,
+        *,
+        _soup: BeautifulSoup | None = None,
+    ) -> SMSDetectionResult:
+        """Detect SMS platforms from a D2 CrawlRecord object, dict, or duck-type."""
+        now = datetime.now(timezone.utc)
+        if record is None:
+            return self._build_status_result(
+                EvidenceStatus.NOT_OBSERVED, "", now,
+                "No content or signals available for inspection",
+            )
+
+        access_state = get_record_field(record, "access_state")
+        source_url = get_record_url(record)
+        observed_at = parse_iso_timestamp(get_record_field(record, "fetch_timestamp")) or now
+
+        # Inaccessible / non-accessible records yield their preserved status
+        inaccessible_status = map_access_state(access_state)
+        if inaccessible_status is not None:
+            return self._build_status_result(
+                inaccessible_status, source_url, observed_at,
+                f"Page not accessible ({inaccessible_status.value})",
+            )
+
+        if not has_accessible_capture(record, include_scripts=True):
+            return self._build_status_result(
+                EvidenceStatus.UNAVAILABLE, source_url, observed_at,
+                "Accessible record lacked rendered HTML, visible text, and script URLs",
+            )
+
+        html = get_record_field(record, "rendered_html", "") or ""
+        script_urls = get_record_field(record, "script_urls")
+
+        return self.detect_from_html(
+            html=html,
+            source_url=source_url,
+            observed_at=observed_at,
+            script_urls=script_urls,
+            _soup=_soup,
+        )
+
+    def detect_from_crawl_records(
+        self,
+        records: Iterable[Any],
+        *,
+        _soups: dict[int, BeautifulSoup] | None = None,
+    ) -> SMSDetectionResult:
+        """Aggregate SMS indicators across multiple CrawlRecords (e.g. CrawlBundle)."""
+        all_matched_indicators: list[SMSFingerprintIndicator] = []
+        best_source_url = ""
+        earliest_time: datetime | None = None
+        now = datetime.now(timezone.utc)
+        record_count = 0
+        has_accessible = False
+        has_accessible_capture_any = False
+        has_blocked = False
+        has_unavailable = False
+        has_error = False
+
+        for rec in records:
+            record_count += 1
+            access_state = get_record_field(rec, "access_state")
+            rec_dt = parse_iso_timestamp(get_record_field(rec, "fetch_timestamp"))
+            if rec_dt is not None:
+                if earliest_time is None or rec_dt < earliest_time:
+                    earliest_time = rec_dt
+
+            inaccessible_status = map_access_state(access_state)
+            if inaccessible_status is None:
+                has_accessible = True
+                if has_accessible_capture(rec, include_scripts=True):
+                    has_accessible_capture_any = True
+            elif inaccessible_status == EvidenceStatus.BLOCKED:
+                has_blocked = True
+            elif inaccessible_status == EvidenceStatus.UNAVAILABLE:
+                has_unavailable = True
+            elif inaccessible_status == EvidenceStatus.ERROR:
+                has_error = True
+
+            rec_soup = _soups.get(id(rec)) if _soups is not None else None
+            res = self.detect_from_crawl_record(rec, _soup=rec_soup)
+            if not best_source_url and res.evidence.source_url:
+                best_source_url = res.evidence.source_url
+            if res.raw_indicators:
+                all_matched_indicators.extend(res.raw_indicators)
+            elif res.matched_indicators:
+                all_matched_indicators.extend(res.matched_indicators)
+
+        effective_time = earliest_time if earliest_time is not None else now
+
+        # Priority when no records had accessible usable content: Blocked > Unavailable > Error
+        if record_count > 0 and (not has_accessible or not has_accessible_capture_any) and not all_matched_indicators:
+            aggregate_status = (
+                EvidenceStatus.BLOCKED if has_blocked
+                else EvidenceStatus.UNAVAILABLE if (has_unavailable or has_accessible)
+                else EvidenceStatus.ERROR
+            )
+            return self._build_status_result(
+                aggregate_status, best_source_url, effective_time,
+                f"Pages inaccessible ({aggregate_status.value})",
+            )
+
+        # Preserve every per-page observation (distinct source_url / signal / value)
+        raw_seen_keys: set[tuple[str, str, str, str, str]] = set()
+        raw_indicators: list[SMSFingerprintIndicator] = []
+        # Deduplicate indicators for scoring stability
+        seen_keys: set[tuple[str, str, str]] = set()
+        deduped: list[SMSFingerprintIndicator] = []
+        for ind in all_matched_indicators:
+            raw_key = (
+                ind.platform,
+                ind.source_url,
+                ind.signal_type,
+                ind.indicator_name,
+                ind.matched_value,
+            )
+            if raw_key not in raw_seen_keys:
+                raw_seen_keys.add(raw_key)
+                raw_indicators.append(ind)
+
+            key = (ind.platform, ind.indicator_name, ind.matched_value)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                deduped.append(ind)
+
+        matched_source_url = next(
+            (ind.source_url for ind in raw_indicators if ind.source_url),
+            best_source_url,
+        )
+
+        return self._evaluate_sms_scores(
+            matched_indicators=deduped,
+            source_url=matched_source_url,
+            observed_at=effective_time,
+            raw_indicators=raw_indicators,
+        )
+
+    def detect_from_crawl_bundle(self, crawl_bundle: Any) -> SMSDetectionResult:
+        """Detect SMS platforms from a D2 CrawlBundle object or dict."""
+        records = getattr(crawl_bundle, "records", None) or (crawl_bundle.get("records") if isinstance(crawl_bundle, dict) else None)
+        if records is None and isinstance(crawl_bundle, (list, tuple)):
+            records = crawl_bundle
+        return self.detect_from_crawl_records(records or [])
+
+    def _collect_matched_indicators(
+        self,
+        soup: BeautifulSoup,
+        raw_html: str,
+        extra_script_urls: Sequence[str] | None = None,
+        source_url: str = "",
+        observed_at: datetime | None = None,
+    ) -> list[SMSFingerprintIndicator]:
+        """Inspect HTML, scripts, attributes against SMS fingerprint rules."""
+        matched: list[SMSFingerprintIndicator] = []
+
+        script_srcs, _, inline_blob, dom_elements, dom_attrs = collect_dom_signals(
+            soup,
+            extra_script_urls=extra_script_urls,
+            attr_prefixes=("data-smsbump",),
+        )
+
+        def add_indicator(rule: SMSFingerprintRule, val: str):
+            matched.append(
+                SMSFingerprintIndicator(
+                    platform=rule.platform,
+                    signal_type=rule.signal_type,
+                    indicator_name=rule.indicator_name,
+                    matched_value=val,
+                    strength=rule.strength,
+                    method=rule.method,
+                    source_url=source_url,
+                    observed_at=observed_at,
+                    active_usage_proved=False,
+                )
+            )
+
+        for rule in self.rules:
+            if rule.signal_type == "script_url":
+                for src in script_srcs:
+                    if self._matches_pattern(extract_url_match_target(src), rule.pattern, rule.is_regex):
+                        add_indicator(rule, src)
+                        break
+            elif rule.signal_type == "dom_element":
+                for el_str in dom_elements:
+                    if self._matches_pattern(el_str, rule.pattern, rule.is_regex):
+                        add_indicator(rule, el_str.strip())
+                        break
+            elif rule.signal_type == "dom_attribute":
+                for attr_str in dom_attrs:
+                    if self._matches_pattern(attr_str, rule.pattern, rule.is_regex):
+                        add_indicator(rule, attr_str.strip())
+                        break
+            elif rule.signal_type == "inline_script":
+                if inline_blob and self._matches_pattern(inline_blob, rule.pattern, rule.is_regex):
+                    add_indicator(rule, rule.pattern)
+
+        return matched
+
+    def _evaluate_sms_scores(
+        self,
+        matched_indicators: list[SMSFingerprintIndicator],
+        source_url: str,
+        observed_at: datetime,
+        raw_indicators: list[SMSFingerprintIndicator] | None = None,
+    ) -> SMSDetectionResult:
+        """Evaluate matched indicators for SMS platforms and construct evidence-qualified records."""
+        effective_raw = raw_indicators if raw_indicators is not None else matched_indicators
+        by_platform: dict[str, list[SMSFingerprintIndicator]] = {
+            SMS_SMSBUMP: [],
+        }
+        raw_by_platform: dict[str, list[SMSFingerprintIndicator]] = {
+            SMS_SMSBUMP: [],
+        }
+        for ind in matched_indicators:
+            if ind.platform in by_platform:
+                by_platform[ind.platform].append(ind)
+        for ind in effective_raw:
+            if ind.platform in raw_by_platform:
+                raw_by_platform[ind.platform].append(ind)
+
+        detected_platforms: list[str] = []
+        unverified_platforms: list[str] = []
+        confidence_breakdown: dict[str, Any] = {}
+        detected_technologies: list[DetectedTechnologyRecord] = []
+        best_conf = 0.0
+        best_method = EvidenceMethod.DOM
+
+        for platform_name in (SMS_SMSBUMP,):
+            inds = by_platform[platform_name]
+            raw_inds = raw_by_platform[platform_name] or inds
+
+            if not inds:
+                confidence_breakdown[platform_name] = {
+                    "detected": False, "confidence": 0.0, "indicators_count": 0,
+                    "active_usage_proved": False, "qualification": "Not observed on analyzed pages",
+                }
+                continue
+
+            has_strong_script = any(i.signal_type == "script_url" and i.strength == "strong" for i in inds)
+            has_strong_dom = any(i.signal_type in ("dom_element", "dom_attribute") and i.strength == "strong" for i in inds)
+            has_medium = any(i.strength == "medium" for i in inds)
+            has_weak_only = all(i.strength == "weak" for i in inds)
+
+            if has_strong_script and has_strong_dom:
+                conf = 0.85
+                qualification = "Public script and widget embed detected (presence verified; active store campaign not proved)"
+                method = EvidenceMethod.URL
+                status = EvidenceStatus.FOUND
+            elif has_strong_script:
+                conf = 0.75
+                qualification = "Public vendor script marker detected (presence verified; active store campaign not proved)"
+                method = EvidenceMethod.URL
+                status = EvidenceStatus.FOUND
+            elif has_strong_dom:
+                conf = 0.75
+                qualification = "Public widget element/attribute detected (presence verified; active store campaign not proved)"
+                method = EvidenceMethod.DOM
+                status = EvidenceStatus.FOUND
+            elif has_medium:
+                conf = 0.60
+                qualification = "Inline script/global reference detected (unverified/possible presence; active usage not proved)"
+                method = inds[0].method
+                status = EvidenceStatus.UNVERIFIED
+            elif has_weak_only:
+                conf = 0.40
+                qualification = "Generic/weak marker detected (unverified/inconclusive)"
+                method = inds[0].method
+                status = EvidenceStatus.UNVERIFIED
+            else:
+                conf = 0.50
+                qualification = "Ambiguous marker detected"
+                method = inds[0].method
+                status = EvidenceStatus.UNVERIFIED
+
+            platform_source_urls = list(
+                dict.fromkeys(i.source_url for i in raw_inds if i.source_url)
+            )
+            tech_source_url = platform_source_urls[0] if platform_source_urls else source_url
+
+            if status == EvidenceStatus.FOUND:
+                detected_platforms.append(platform_name)
+                tech_evidence = "; ".join(
+                    f"{i.signal_type}:{i.indicator_name}={i.matched_value}" for i in inds
+                )[:500]
+                detected_technologies.append(
+                    DetectedTechnologyRecord(
+                        category="sms",
+                        name=platform_name,
+                        confidence=confidence_to_tier(conf),
+                        evidence=tech_evidence or qualification,
+                        source_url=tech_source_url,
+                    )
+                )
+            else:
+                unverified_platforms.append(platform_name)
+
+            if conf > best_conf:
+                best_conf = conf
+                best_method = method
+
+            confidence_breakdown[platform_name] = {
+                "detected": status == EvidenceStatus.FOUND,
+                "confidence": conf,
+                "status": status.value,
+                "indicators": [i.indicator_name for i in inds],
+                "active_usage_proved": False,
+                "qualification": qualification,
+                "source_url": tech_source_url,
+                "source_urls": platform_source_urls,
+            }
+
+        if detected_platforms:
+            primary_val = ", ".join(detected_platforms)
+            primary_status = EvidenceStatus.FOUND
+            primary_conf = best_conf
+            primary_method = best_method
+            qualification_str = f"Detected public markers for {primary_val} (presence only; active store usage not proved)"
+        elif unverified_platforms:
+            primary_val = None
+            primary_status = EvidenceStatus.UNVERIFIED
+            primary_conf = best_conf
+            primary_method = best_method
+            qualification_str = f"Possible unverified markers for {', '.join(unverified_platforms)} (inconclusive)"
+        else:
+            primary_val = None
+            primary_status = EvidenceStatus.NOT_OBSERVED
+            primary_conf = 1.0
+            primary_method = EvidenceMethod.DOM
+            qualification_str = "No public SMS platform markers observed on analyzed pages"
+
+        summary = EvidenceRecord(
+            field="detected_technologies",
+            value=primary_val,
+            status=primary_status,
+            source_url=source_url,
+            observed_at=observed_at,
+            method=primary_method,
+            confidence=primary_conf,
+        )
+
+        return SMSDetectionResult(
+            evidence=summary,
+            detected_platforms=detected_platforms,
+            unverified_platforms=unverified_platforms,
+            matched_indicators=matched_indicators,
+            confidence_breakdown=confidence_breakdown,
+            records={},
+            detected_technologies=detected_technologies,
+            active_usage_proved=False,
+            evidence_qualification=qualification_str,
+            raw_indicators=list(effective_raw),
+            detector_version=DETECTOR_VERSION,
+            rule_version=RULE_VERSION,
+        )
+
+    def _build_status_result(
+        self,
+        status: EvidenceStatus,
+        source_url: str,
+        observed_at: datetime,
+        qualification: str,
+    ) -> SMSDetectionResult:
+        """Construct a clean, schema-adhering result for empty or non-accessible states."""
+        summary = EvidenceRecord(
+            field="detected_technologies",
+            value=None,
+            status=status,
+            source_url=source_url,
+            observed_at=observed_at,
+            method=EvidenceMethod.DOM,
+            confidence=1.0,
+        )
+        return SMSDetectionResult(
+            evidence=summary,
+            detected_platforms=[],
+            unverified_platforms=[],
+            matched_indicators=[],
+            confidence_breakdown={"status": status.value},
+            records={},
+            detected_technologies=[],
+            active_usage_proved=False,
+            evidence_qualification=qualification,
+            raw_indicators=[],
+            detector_version=DETECTOR_VERSION,
+            rule_version=RULE_VERSION,
+        )
+
+    @staticmethod
+    def _matches_pattern(text: str, pattern: str, is_regex: bool) -> bool:
+        """Helper to match text using exact substring or regex case-insensitively."""
+        return matches_pattern(text, pattern, is_regex)
+
+
+def detect_sms_platforms(crawl_bundle: Any) -> SMSDetectionResult:
+    """Convenience functional helper to detect SMS platforms across a crawl bundle."""
+    return SMSDetector().detect_from_crawl_bundle(crawl_bundle)
